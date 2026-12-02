@@ -16,10 +16,8 @@ from kivy.graphics import Color, Line, Mesh
 from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.widget import Widget
+
 from app.ui.components.forecast_chart import PREVIEW_HISTORY_BARS
-
-recent = a["recent_series"]["close"].tolist()[-PREVIEW_HISTORY_BARS:]
-
 from app.ui.layout import (
     ACCENT,
     CARD,
@@ -122,7 +120,7 @@ class Sparkline(Widget):
 class MetricTile(BoxLayout):
     """Small rounded tile: caption above value. Used on cards and the detail screen."""
 
-    def __init__(self, caption, height_dp=50, **kwargs):
+    def __init__(self, caption, height_dp=54, **kwargs):
         super().__init__(
             orientation="vertical",
             size_hint_y=None,
@@ -171,6 +169,7 @@ class ForecastCard(BoxLayout):
                               font_size=sp(13), radius_dp=14)
         self.change_tag.size_hint_x = None
         self.change_tag.width = dp(104)
+        self.change_tag.pos_hint = {"center_y": 0.5}
         top.add_widget(badge)
         top.add_widget(names)
         top.add_widget(self.change_tag)
@@ -185,9 +184,9 @@ class ForecastCard(BoxLayout):
         self.add_widget(self.sparkline)
 
         # Row 4: stat tiles.
-        stats = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(8))
-        self.target_tile = MetricTile("7-day target", height_dp=50)
-        self.bar_tile = MetricTile("Last 4h bar", height_dp=50)
+        stats = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(8))
+        self.target_tile = MetricTile("7-day target", height_dp=54)
+        self.bar_tile = MetricTile("Last 4h bar", height_dp=54)
         stats.add_widget(self.target_tile)
         stats.add_widget(self.bar_tile)
         self.add_widget(stats)
@@ -216,9 +215,13 @@ class ForecastCard(BoxLayout):
         self.price_label.text = fmt_price(a.get("last_price"))
         self.change_tag.text = f"7d {fmt_pct(pct)}"
         self.change_tag.set_fill(tint(colour, 0.16), text_color=colour)
-        recent = a["recent_series"]["close"].tolist()
+
+        # The forecast may carry 30 days of history for the expanded chart;
+        # the card sparkline shows only the last 7 days.
+        recent = a["recent_series"]["close"].tolist()[-PREVIEW_HISTORY_BARS:]
         projection = forecast["predicted_close"].tolist()
         self.sparkline.set_values(recent, projection)
+
         self.target_tile.set_value(fmt_price(a.get("expected_price_7d")), colour)
         self.bar_tile.set_value(fmt_ts(a.get("last_timestamp"), short=True))
 
