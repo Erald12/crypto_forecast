@@ -93,21 +93,25 @@ jobs:
       # Buildozer's SDK bootstrap can finish without installing platform 35
       # (the build then fails with "Requested API target 35 is not available").
       # Install it explicitly with the SDK tools preinstalled on the runner.
-      - name: Ensure Android platform 35 for Buildozer
+      - name: Remove partial numpy build
+        run: rm -rf .buildozer/android/platform/build-arm64-v8a/build/other_builds/numpy
+
+      - name: Ensure Android SDK for Buildozer
         run: |
           set -euo pipefail
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           mkdir -p "$SDK_ROOT"
-          if [ ! -d "$SDK_ROOT/platforms/android-35" ]; then
-            # `yes` exits with SIGPIPE once sdkmanager stops reading, so tolerate that here.
-            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
-            # Licenses are accepted now, so no pipe is needed.
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
-              "platforms;android-35" "build-tools;35.0.0" "platform-tools"
-          fi
-          test -d "$SDK_ROOT/platforms/android-35"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "cmdline-tools;latest" "platform-tools" \
+            "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           ls "$SDK_ROOT/platforms"
+
+      - name: Build debug APK
+        if: env.BUILD_TYPE == 'debug'
+        run: buildozer -v android debug
 
       - name: Build debug APK
         if: env.BUILD_TYPE == 'debug'
