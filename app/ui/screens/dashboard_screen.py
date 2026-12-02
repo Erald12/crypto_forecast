@@ -51,12 +51,13 @@ DISCLAIMER = (
 
 
 class DashboardScreen(Screen):
-    def __init__(self, assets, on_refresh, on_asset_selected, **kwargs):
+    def __init__(self, assets, on_refresh, on_asset_selected, on_expand=None, **kwargs):
         super().__init__(**kwargs)
         self.assets = list(assets)
         self.focus_symbol = self.assets[0]
         self._on_refresh = on_refresh
         self._on_asset_selected = on_asset_selected
+        self._on_expand = on_expand or (lambda symbol: None)
         self._forecasts = {}
         self._busy = False
         self._dots = 0
@@ -90,7 +91,7 @@ class DashboardScreen(Screen):
         root.add_widget(self.refresh_btn)
 
         scroll, content = scroll_column()
-        self.chart_panel = ChartPanel()
+        self.chart_panel = ChartPanel(on_expand=lambda: self._on_expand(self.focus_symbol))
         content.add_widget(self.chart_panel)
 
         content.add_widget(make_label("All assets", font_size=sp(16), bold=True,

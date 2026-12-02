@@ -47,6 +47,7 @@ try:
     from app.forecasting.forecaster import Forecaster
     from app.ui.screens.asset_detail_screen import AssetDetailScreen
     from app.ui.screens.dashboard_screen import DashboardScreen
+    from app.ui.screens.chart_screen import ChartScreen
 except Exception:
     _IMPORT_ERROR = traceback.format_exc()
 
@@ -240,10 +241,14 @@ class CryptoForecastApp(App):
                 assets=config.ASSETS,
                 on_refresh=self.refresh_forecasts,
                 on_asset_selected=self.open_asset,
+                on_expand=self.open_chart,
             )
             self.screen_manager.add_widget(dashboard)
-            detail = AssetDetailScreen(name="detail", on_back=self.go_dashboard)
+            detail = AssetDetailScreen(name="detail", on_back=self.go_dashboard,
+                                       on_expand=self.open_chart)
             self.screen_manager.add_widget(detail)
+            chart = ChartScreen(name="chart", on_back=self.go_back_from_chart)
+            self.screen_manager.add_widget(chart)
 
         self.screen_manager.current = "dashboard"
         self.refresh_forecasts()
@@ -275,6 +280,25 @@ class CryptoForecastApp(App):
         except Exception:
             self._report_error(f"open_asset:{symbol}", "Could not open asset")
 
+    def open_chart(self, symbol):
+        try:
+            current = self.screen_manager.current
+            if current != "chart":
+                self._chart_return = current
+            chart = self.screen_manager.get_screen("chart")
+            chart.show_forecast(symbol, self._forecasts.get(symbol))
+            self.screen_manager.transition.direction = "left"
+            self.screen_manager.current = "chart"
+        except Exception:
+            self._report_error(f"open_chart:{symbol}", "Could not open chart")
+
+    def go_back_from_chart(self, *_):
+        try:
+            self.screen_manager.transition.direction = "right"
+            self.screen_manager.current = getattr(self, "_chart_return", None) or "dashboard"
+        except Exception:
+            self._report_error("back-from-chart", "Navigation error")
+
     def go_dashboard(self, *_):
         try:
             self.screen_manager.transition.direction = "right"
@@ -286,7 +310,11 @@ class CryptoForecastApp(App):
         # 27 = Android back. Return to dashboard from detail; otherwise let the OS handle it.
         if key == 27:
             try:
-                if self.screen_manager.current == "detail":
+                current = self.screen_manager.current
+                if current == "chart":
+                    self.go_back_from_chart()
+                    return True
+                if current == "detail":
                     self.go_dashboard()
                     return True
             except Exception:

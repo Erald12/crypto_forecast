@@ -36,9 +36,11 @@ DISCLAIMER = (
 
 
 class AssetDetailScreen(Screen):
-    def __init__(self, on_back, **kwargs):
+    def __init__(self, on_back, on_expand=None, **kwargs):
         super().__init__(**kwargs)
         self._on_back = on_back
+        self._on_expand = on_expand or (lambda symbol: None)
+        self._symbol = None
 
         root = BoxLayout(
             orientation="vertical",
@@ -77,7 +79,8 @@ class AssetDetailScreen(Screen):
 
         attrs = forecast.attrs
 
-        panel = ChartPanel()
+        self._symbol = symbol
+        panel = ChartPanel(on_expand=lambda: self._expand())
         panel.show_forecast(f"{name} · 7-day forecast (4h bars)", forecast)
         self.content.add_widget(panel)
 
@@ -99,6 +102,9 @@ class AssetDetailScreen(Screen):
 
     def _back(self, *_):
         self._on_back()
+
+    def _expand(self):
+        self._on_expand(self._symbol)
 
     def _metrics_grid(self, attrs):
         grid = GridLayout(cols=2, size_hint_y=None, spacing=dp(8))
