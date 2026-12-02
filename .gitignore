@@ -1,0 +1,19 @@
+# Buildozer build output and caches
+.buildozer/
+bin/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local runtime files
+error.log
+error.log.1
+market_cache/
+*.tmp
+
+# Signing keys must never be committed
+*.keystore
+*.jks
