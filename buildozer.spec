@@ -64,7 +64,6 @@ android.private_storage = True
 
 # Background colour behind the presplash image (matches the artwork).
 android.presplash_color = #060A14
-android.accept_sdk_license = True
 android.allow_backup = False
 android.logcat_filters = *:S python:D
 android.private_storage = True
