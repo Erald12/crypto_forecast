@@ -1,45 +1,135 @@
 """
-Summary card for one asset: current price, 7-day target, projected % change,
-and the last 4h bar timestamp, plus a source/warning footer.
+Coin card for the dashboard and reusable stat tiles for the detail screen.
 
-Every child has an explicit height and the card height is the sum of its
-children, so nothing overlaps or clips at any font scale.
+Card layout (top to bottom):
+  badge + name + subtitle        change tag
+  big current price
+  sparkline: recent closes (solid) and 7-day projection (dashed)
+  stat row: 7-day target | last 4h bar
+  footer: data source, or the first warning
+
+Every child has an explicit height, and the card height is the sum of its
+children, so nothing overlaps or clips.
 """
 
+from kivy.graphics import Color, Line, Mesh
 from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.gridlayout import GridLayout
+from kivy.uix.widget import Widget
 
 from app.ui.layout import (
+    ACCENT,
     CARD,
+    CARD_HI,
     MUTED,
     TEXT,
+    TILE_RADIUS_DP,
+    UP,
     WARN,
+    Tag,
     apply_background,
     change_color,
+    coin_title,
     display_name,
     fmt_pct,
     fmt_price,
     fmt_ts,
     make_label,
+    tint,
 )
 
-TILE_HEIGHT_DP = 48
+SPARKLINE_HEIGHT_DP = 64
 TAP_SLOP_DP = 10
 
 
-class MetricTile(BoxLayout):
-    """Caption above value, both with explicit heights (48dp total)."""
+def _flatten(points):
+    flat = []
+    for x, y in points:
+        flat.append(x)
+        flat.append(y)
+    return flat
 
-    def __init__(self, caption, **kwargs):
+
+class Sparkline(Widget):
+    """Recent closes as a solid line, the projection as a dashed line, and a soft fill."""
+
+    def __init__(self, **kwargs):
+        super().__init__(size_hint_y=None, height=dp(SPARKLINE_HEIGHT_DP), **kwargs)
+        self._hist = []
+        self._pred = []
+        self.bind(pos=self._redraw, size=self._redraw)
+
+    def set_values(self, history, projection):
+        self._hist = list(history)
+        self._pred = list(projection)
+        self._redraw()
+
+    def clear(self):
+        self._hist, self._pred = [], []
+        self._redraw()
+
+    def _redraw(self, *_):
+        self.canvas.clear()
+        if len(self._hist) < 2:
+            return
+        values = self._hist + self._pred
+        lo, hi = min(values), max(values)
+        span = hi - lo if hi > lo else max(abs(hi) * 0.01, 1.0)
+        lo -= span * 0.06
+        hi += span * 0.06
+
+        n_hist, n_pred = len(self._hist), len(self._pred)
+        total = n_hist + n_pred - 1
+        left, right = self.x + dp(2), self.right - dp(2)
+        bottom, top = self.y + dp(4), self.top - dp(4)
+        if right <= left or top <= bottom:
+            return
+
+        def px(i):
+            return left + (right - left) * min(max(i / total, 0.0), 1.0)
+
+        def py(v):
+            return bottom + (top - bottom) * min(max((v - lo) / (hi - lo), 0.0), 1.0)
+
+        actual = [(px(i), py(v)) for i, v in enumerate(self._hist)]
+        with self.canvas:
+            # Soft fill under the actual line.
+            Color(*tint(ACCENT, 0.10))
+            verts, idx = [], []
+            for k, (x, y) in enumerate(actual):
+                verts += [x, y, 0, 0, x, bottom, 0, 0]
+                if k > 0:
+                    a, b = 2 * (k - 1), 2 * (k - 1) + 1
+                    c, d = 2 * k, 2 * k + 1
+                    idx += [a, b, c, b, d, c]
+            if idx:
+                Mesh(vertices=verts, indices=idx, mode="triangles")
+
+            Color(*ACCENT)
+            Line(points=_flatten(actual), width=dp(1.6))
+
+            if self._pred:
+                start = (px(n_hist - 1), py(self._hist[-1]))
+                projection = [start] + [(px(n_hist + j), py(v)) for j, v in enumerate(self._pred)]
+                Color(*UP)
+                Line(points=_flatten(projection), width=dp(1.6),
+                     dash_length=dp(4), dash_offset=dp(2))
+
+
+class MetricTile(BoxLayout):
+    """Small rounded tile: caption above value. Used on cards and the detail screen."""
+
+    def __init__(self, caption, height_dp=50, **kwargs):
         super().__init__(
             orientation="vertical",
             size_hint_y=None,
-            height=dp(TILE_HEIGHT_DP),
+            height=dp(height_dp),
+            padding=[dp(10), dp(6), dp(10), dp(6)],
             **kwargs,
         )
-        self.caption = make_label(caption, font_size=sp(12), color=MUTED, height_dp=18)
-        self.value = make_label("--", font_size=sp(17), bold=True, height_dp=30)
+        apply_background(self, CARD_HI, radius_dp=TILE_RADIUS_DP)
+        self.caption = make_label(caption, font_size=sp(11), color=MUTED, height_dp=16)
+        self.value = make_label("--", font_size=sp(16), bold=True, height_dp=24)
         self.add_widget(self.caption)
         self.add_widget(self.value)
 
@@ -53,8 +143,8 @@ class ForecastCard(BoxLayout):
         super().__init__(
             orientation="vertical",
             size_hint_y=None,
-            padding=dp(12),
-            spacing=dp(6),
+            padding=dp(16),
+            spacing=dp(10),
             **kwargs,
         )
         self.symbol = symbol
@@ -63,59 +153,83 @@ class ForecastCard(BoxLayout):
         apply_background(self, CARD)
         self.bind(minimum_height=self.setter("height"))
 
-        header = BoxLayout(size_hint_y=None, height=dp(24), spacing=dp(8))
-        self.name_label = make_label(display_name(symbol), font_size=sp(17), bold=True,
-                                     height_dp=24)
-        self.name_label.size_hint_x = 0.6
-        self.tag_label = make_label("Details  >", font_size=sp(12), color=MUTED,
-                                    halign="right", height_dp=24)
-        self.tag_label.size_hint_x = 0.4
-        header.add_widget(self.name_label)
-        header.add_widget(self.tag_label)
-        self.add_widget(header)
+        # Row 1: badge, name, and change tag.
+        top = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(10))
+        badge = Tag(display_name(symbol)[:3], fill=tint(ACCENT, 0.18), text_color=ACCENT,
+                    font_size=sp(12), radius_dp=12, height_dp=40)
+        badge.size_hint_x = None
+        badge.width = dp(44)
+        names = BoxLayout(orientation="vertical", size_hint_x=1)
+        names.add_widget(make_label(coin_title(symbol), font_size=sp(16), bold=True,
+                                    height_dp=22))
+        names.add_widget(make_label(f"{display_name(symbol)} / USD · 4h bars",
+                                    font_size=sp(11), color=MUTED, height_dp=16))
+        self.change_tag = Tag("--", fill=CARD_HI, text_color=MUTED, height_dp=28,
+                              font_size=sp(13), radius_dp=14)
+        self.change_tag.size_hint_x = None
+        self.change_tag.width = dp(104)
+        top.add_widget(badge)
+        top.add_widget(names)
+        top.add_widget(self.change_tag)
+        self.add_widget(top)
 
-        grid = GridLayout(cols=2, size_hint_y=None, spacing=dp(6))
-        grid.bind(minimum_height=grid.setter("height"))
-        self.price_tile = MetricTile("Current price")
-        self.target_tile = MetricTile("7-day target")
-        self.change_tile = MetricTile("Projected change")
-        self.bar_tile = MetricTile("Last 4h bar")
-        for tile in (self.price_tile, self.target_tile, self.change_tile, self.bar_tile):
-            grid.add_widget(tile)
-        self.add_widget(grid)
+        # Row 2: big price.
+        self.price_label = make_label("--", font_size=sp(26), bold=True, height_dp=34)
+        self.add_widget(self.price_label)
 
-        self.footer = make_label("Loading...", font_size=sp(11), color=MUTED, height_dp=18)
+        # Row 3: sparkline.
+        self.sparkline = Sparkline()
+        self.add_widget(self.sparkline)
+
+        # Row 4: stat tiles.
+        stats = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(8))
+        self.target_tile = MetricTile("7-day target", height_dp=50)
+        self.bar_tile = MetricTile("Last 4h bar", height_dp=50)
+        stats.add_widget(self.target_tile)
+        stats.add_widget(self.bar_tile)
+        self.add_widget(stats)
+
+        # Row 5: footer.
+        self.footer = make_label("Loading...", font_size=sp(11), color=MUTED, height_dp=16)
         self.add_widget(self.footer)
 
     # -- data ---------------------------------------------------------------
 
     def update(self, forecast):
         if forecast is None:
-            self.price_tile.set_value("--")
+            self.price_label.text = "--"
+            self.change_tag.set_fill(CARD_HI, text_color=MUTED)
+            self.change_tag.text = "No forecast"
+            self.sparkline.clear()
             self.target_tile.set_value("--")
-            self.change_tile.set_value("--", MUTED)
             self.bar_tile.set_value("--")
-            self.footer.text = "No forecast yet. Tap Refresh Forecast."
+            self.footer.text = "Tap Refresh Forecast to load."
             self.footer.color = MUTED
             return
 
         a = forecast.attrs
         pct = a.get("pct_change_7d")
-        self.price_tile.set_value(fmt_price(a.get("last_price")))
-        self.target_tile.set_value(fmt_price(a.get("expected_price_7d")))
-        self.change_tile.set_value(fmt_pct(pct), change_color(pct))
+        colour = change_color(pct)
+        self.price_label.text = fmt_price(a.get("last_price"))
+        self.change_tag.text = f"7d {fmt_pct(pct)}"
+        self.change_tag.set_fill(tint(colour, 0.16), text_color=colour)
+        recent = a["recent_series"]["close"].tolist()
+        projection = forecast["predicted_close"].tolist()
+        self.sparkline.set_values(recent, projection)
+        self.target_tile.set_value(fmt_price(a.get("expected_price_7d")), colour)
         self.bar_tile.set_value(fmt_ts(a.get("last_timestamp"), short=True))
 
         warnings = a.get("warnings") or []
         source = a.get("data_source", "unknown")
+        model = a.get("model_label")
         if warnings:
             self.footer.text = f"{source} · {warnings[0]}"
             self.footer.color = WARN
         else:
-            self.footer.text = f"Source: {source}"
+            self.footer.text = f"{model} · {source}" if model else f"Source: {source}"
             self.footer.color = MUTED
 
-    # -- tap detection (ignores drags so scrolling never opens details) ------
+    # -- tap detection (drags never count as taps) -----------------------------
 
     def on_touch_down(self, touch):
         if self.collide_point(*touch.pos):

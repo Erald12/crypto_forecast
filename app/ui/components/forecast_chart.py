@@ -31,6 +31,7 @@ from app.ui.layout import (
     make_button,
     make_label,
     sp,
+    tint,
 )
 
 PREVIEW_HEIGHT_DP = 220
@@ -248,6 +249,20 @@ class ForecastChart(Widget):
                         idx += [a, b, c, b, d, c]
                 if idx:
                     Color(*BAND)
+                    Mesh(vertices=verts, indices=idx, mode="triangles")
+
+            # Soft fill under the actual price line.
+            if last_h >= first_h:
+                verts, idx = [], []
+                for k, i in enumerate(range(first_h, last_h + 1)):
+                    x, y = px(i), py(self._hist[i])
+                    verts += [x, y, 0, 0, x, bottom, 0, 0]
+                    if k > 0:
+                        a, b = 2 * (k - 1), 2 * (k - 1) + 1
+                        c, d = 2 * k, 2 * k + 1
+                        idx += [a, b, c, b, d, c]
+                if idx:
+                    Color(*tint(ACCENT, 0.10))
                     Mesh(vertices=verts, indices=idx, mode="triangles")
 
             # Actual price line.

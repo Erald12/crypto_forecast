@@ -1,25 +1,28 @@
 """
 7-day price forecaster for 4h bars.
 
+Three models are compared on the same chronological holdout:
+  * gradient boosting
+  * random forest
+  * extra trees
+
+The model with the highest holdout skill is chosen and refitted on all data for
+the forecast. Skill is measured against a zero-change baseline.
+
 Method:
   * Target is the next 4h bar's log return.
-  * A gradient boosting model is trained on the features in features.py.
-  * The forecast is produced recursively: each predicted bar is appended to a
-    working window and the features are recomputed for the next step. 42 steps
-    cover 168 hours (7 days).
-  * A chronological holdout measures skill against a zero-change baseline. The
-    holdout residual spread sets approximate 95% bands that widen with sqrt(k).
+  * The forecast is recursive: each predicted bar is appended to a working window,
+    and features are recomputed for the next step. 42 steps = 168 hours (7 days).
+  * Bands are approximate 95% ranges from the holdout residual spread, widening with sqrt(k).
 
 Output:
-  forecast(...) returns a DataFrame with columns
-      timestamp, predicted_close, lower, upper
-  and stores summary data in .attrs:
-      symbol, data_source, last_price, last_timestamp,
-      expected_price_7d, pct_change_7d, recent_series (DataFrame: timestamp, close),
-      holdout_mae, naive_mae, skill, residual_std, trained_rows, warnings
+  forecast(...) returns a DataFrame with columns timestamp, predicted_close, lower, upper.
+  .attrs holds: symbol, data_source, last_price, last_timestamp, expected_price_7d,
+  pct_change_7d, recent_series, holdout_mae, naive_mae, skill, residual_std,
+  trained_rows, warnings, model, model_label, model_skills.
 
-Known limitation: recursive multi-step forecasts of crypto prices have low
-skill. The skill metric and warnings are included so the UI can say so.
+Known limitation: recursive multi-day price forecasts have low skill. The skill
+values and warnings are reported so the UI can show them.
 """
 
 import logging
@@ -28,8 +31,10 @@ import numpy as np
 import pandas as pd
 
 from app.data.cleaner import clean_ohlcv
+from app.forecasting.extra_trees import ExtraTreesModel
 from app.forecasting.features import FEATURE_COLUMNS, build_features
 from app.forecasting.gradient_boosting import GradientBoostingModel
+from app.forecasting.random_forest import RandomForestModel
 
 logger = logging.getLogger(__name__)
 
@@ -38,16 +43,35 @@ BAR_HOURS = 4
 RECENT_BARS = 42            # 7 days of history for charting
 WINDOW_BARS = 240           # bars kept in the working window during rollout
 MIN_ROWS = 200
+MIN_HOLDOUT_TRAIN = 100     # smallest training split for the holdout fit
+MIN_HOLDOUT_TEST = 20
+
+MODEL_BUILDERS = {
+    "gradient_boosting": GradientBoostingModel,
+    "random_forest": RandomForestModel,
+    "extra_trees": ExtraTreesModel,
+}
+MODEL_LABELS = {
+    "gradient_boosting": "Gradient boosting",
+    "random_forest": "Random forest",
+    "extra_trees": "Extra trees",
+}
+DEFAULT_MODEL = "gradient_boosting"
 
 
 class Forecaster:
     def __init__(self, horizon_steps=HORIZON_STEPS, holdout_fraction=0.15,
-                 window=WINDOW_BARS, min_rows=MIN_ROWS, random_state=42):
+                 window=WINDOW_BARS, min_rows=MIN_ROWS, random_state=42,
+                 model_names=None):
         self.horizon = int(horizon_steps)
         self.holdout_fraction = float(holdout_fraction)
         self.window = int(window)
         self.min_rows = int(min_rows)
         self.random_state = random_state
+        self.model_names = list(model_names) if model_names else list(MODEL_BUILDERS)
+        unknown = [name for name in self.model_names if name not in MODEL_BUILDERS]
+        if unknown:
+            raise ValueError(f"unknown model(s): {unknown}")
 
     # -- public -------------------------------------------------------------
 
@@ -60,13 +84,16 @@ class Forecaster:
         if len(X) < self.min_rows // 2:
             raise ValueError(f"{symbol}: only {len(X)} usable training rows after feature warm-up")
 
-        metrics = self._evaluate_holdout(X, y)
+        scores = {name: self._evaluate_holdout(name, X, y) for name in self.model_names}
+        chosen = self._choose_model(scores)
 
-        model = GradientBoostingModel(random_state=self.random_state).fit(X, y)
+        model = MODEL_BUILDERS[chosen](random_state=self.random_state).fit(X, y)
         timestamps, prices = self._recursive_forecast(df, model)
 
-        return self._build_output(df, symbol, timestamps, prices, metrics, len(X),
-                                  history.attrs.get("data_source", "unknown"))
+        return self._build_output(
+            df, symbol, timestamps, prices, scores[chosen], len(X),
+            history.attrs.get("data_source", "unknown"), chosen, scores,
+        )
 
     # -- training -----------------------------------------------------------
 
@@ -76,20 +103,23 @@ class Forecaster:
         data = features.join(target).dropna()
         return data[FEATURE_COLUMNS].to_numpy(dtype=float), data["y"].to_numpy(dtype=float)
 
-    def _evaluate_holdout(self, X, y):
-        """Chronological holdout. Returns error metrics against a zero-change baseline."""
+    def _evaluate_holdout(self, name, X, y):
+        """Fit on the first part of the history and score on the last part."""
         split = int(len(X) * (1.0 - self.holdout_fraction))
-        n_hold = len(X) - split
-        if split < 50 or n_hold < 20:
-            return {"holdout_mae": None, "naive_mae": None, "skill": None,
-                    "residual_std": float(np.std(y))}
+        n_test = len(X) - split
+        if split < MIN_HOLDOUT_TRAIN or n_test < MIN_HOLDOUT_TEST:
+            return self._no_holdout(y)
 
-        model = GradientBoostingModel(random_state=self.random_state).fit(X[:split], y[:split])
+        try:
+            model = MODEL_BUILDERS[name](random_state=self.random_state).fit(X[:split], y[:split])
+        except ValueError as exc:
+            logger.warning("%s holdout fit skipped: %s", name, exc)
+            return self._no_holdout(y)
+
         pred = model.predict(X[split:])
         actual = y[split:]
-
         mae = float(np.mean(np.abs(pred - actual)))
-        naive = float(np.mean(np.abs(actual)))  # predicting zero return
+        naive = float(np.mean(np.abs(actual)))  # zero-change baseline
         skill = float(1.0 - mae / naive) if naive > 0 else None
         return {
             "holdout_mae": mae,
@@ -97,6 +127,18 @@ class Forecaster:
             "skill": skill,
             "residual_std": float(np.std(actual - pred)),
         }
+
+    @staticmethod
+    def _no_holdout(y):
+        return {"holdout_mae": None, "naive_mae": None, "skill": None,
+                "residual_std": float(np.std(y))}
+
+    def _choose_model(self, scores):
+        """Highest holdout skill wins. Falls back to the default model if no skill is known."""
+        ranked = [(s["skill"], name) for name, s in scores.items() if s["skill"] is not None]
+        if ranked:
+            return max(ranked)[1]
+        return DEFAULT_MODEL if DEFAULT_MODEL in scores else next(iter(scores))
 
     # -- recursive rollout --------------------------------------------------
 
@@ -144,7 +186,8 @@ class Forecaster:
 
     # -- output -------------------------------------------------------------
 
-    def _build_output(self, df, symbol, timestamps, prices, metrics, trained_rows, source):
+    def _build_output(self, df, symbol, timestamps, prices, metrics, trained_rows,
+                      source, chosen, scores):
         steps = np.arange(1, len(prices) + 1)
         sigma = metrics["residual_std"]
         band = 1.96 * sigma * np.sqrt(steps)
@@ -169,7 +212,7 @@ class Forecaster:
 
         warnings = []
         if metrics["skill"] is not None and metrics["skill"] <= 0:
-            warnings.append("Model does not beat the zero-change baseline on holdout data.")
+            warnings.append("Best model does not beat the zero-change baseline on holdout data.")
         if source == "stale-cache":
             warnings.append("Showing cached data because the network is unavailable.")
 
@@ -187,5 +230,8 @@ class Forecaster:
             "residual_std": metrics["residual_std"],
             "trained_rows": trained_rows,
             "warnings": warnings,
+            "model": chosen,
+            "model_label": MODEL_LABELS.get(chosen, chosen),
+            "model_skills": {name: s["skill"] for name, s in scores.items()},
         }
         return out
