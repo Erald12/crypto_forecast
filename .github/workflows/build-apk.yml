@@ -100,9 +100,13 @@ jobs:
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           mkdir -p "$SDK_ROOT"
           if [ ! -d "$SDK_ROOT/platforms/android-35" ]; then
+            # `yes` exits with SIGPIPE once sdkmanager stops reading, so tolerate that here.
             yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
-            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+            # Licenses are accepted now, so no pipe is needed.
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+              "platforms;android-35" "build-tools;35.0.0" "platform-tools"
           fi
+          test -d "$SDK_ROOT/platforms/android-35"
           ls "$SDK_ROOT/platforms"
 
       - name: Build debug APK
