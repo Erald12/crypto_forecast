@@ -16,6 +16,9 @@ from kivy.graphics import Color, Line, Mesh
 from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.widget import Widget
+from app.ui.components.forecast_chart import PREVIEW_HISTORY_BARS
+
+recent = a["recent_series"]["close"].tolist()[-PREVIEW_HISTORY_BARS:]
 
 from app.ui.layout import (
     ACCENT,

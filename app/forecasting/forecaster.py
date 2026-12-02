@@ -45,6 +45,8 @@ WINDOW_BARS = 240           # bars kept in the working window during rollout
 MIN_ROWS = 200
 MIN_HOLDOUT_TRAIN = 100     # smallest training split for the holdout fit
 MIN_HOLDOUT_TEST = 20
+CHART_HISTORY_BARS = 180
+
 
 MODEL_BUILDERS = {
     "gradient_boosting": GradientBoostingModel,
@@ -206,8 +208,8 @@ class Forecaster:
         pct_change = (expected_end / last_price - 1.0) * 100.0
 
         recent = pd.DataFrame({
-            "timestamp": df.index[-RECENT_BARS:],
-            "close": df["close"].to_numpy()[-RECENT_BARS:],
+            "timestamp": df.index[-CHART_HISTORY_BARS:],
+            "close": df["close"].to_numpy()[-CHART_HISTORY_BARS:],
         })
 
         warnings = []

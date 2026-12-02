@@ -1,9 +1,11 @@
 """
 Expanded chart screen.
 
-The chart fills the screen. Drag to pan, pinch to zoom, or use the + / - and
-Reset buttons. The axis labels show the visible price range and dates, so they
-update as you zoom and pan.
+The chart fills the screen. It opens on the last 7 days plus the 7-day
+projection and its confidence band. Zoom out (- or pinch) to scroll back through
+the longer history, tap Forecast to zoom in on the projection, and tap Reset to
+return to the opening view. The axis labels show the visible price range and
+dates, so they update as you zoom and pan.
 
 Interface used by main.py:
   ChartScreen(name, on_back)
@@ -14,7 +16,11 @@ from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.screenmanager import Screen
 
-from app.ui.components.forecast_chart import ZOOM_STEP, ForecastChart
+from app.ui.components.forecast_chart import (
+    LEGEND_MARKUP,
+    ZOOM_STEP,
+    ForecastChart,
+)
 from app.ui.layout import (
     CARD,
     CHIP,
@@ -29,13 +35,8 @@ from app.ui.layout import (
     make_label,
 )
 
-HINT = "Drag to pan. Pinch, or use + and -, to zoom. Reset shows the full 7-day view."
-LEGEND_MARKUP = (
-    "[color=5cb8ff]Actual[/color]      "
-    "[color=45d98c]Forecast[/color]      "
-    "[color=5cb8ff]Shaded: approx. 95% range[/color]      "
-    "Vertical line: now"
-)
+HINT = "Drag to pan · pinch or +/- to zoom"
+FOCUS_BARS = 42          # history bars shown when the chart opens (7 days)
 
 
 class ChartScreen(Screen):
@@ -72,16 +73,16 @@ class ChartScreen(Screen):
         panel.add_widget(self.chart)
 
         values_row = BoxLayout(size_hint_y=None, height=dp(20))
-        self.axis_low = make_label("", font_size=None, color=MUTED, height_dp=20)
-        self.axis_high = make_label("", font_size=None, color=MUTED, halign="right",
+        self.axis_low = make_label("", font_size=sp(12), color=MUTED, height_dp=20)
+        self.axis_high = make_label("", font_size=sp(12), color=MUTED, halign="right",
                                     height_dp=20)
         values_row.add_widget(self.axis_low)
         values_row.add_widget(self.axis_high)
         panel.add_widget(values_row)
 
         dates_row = BoxLayout(size_hint_y=None, height=dp(20))
-        self.axis_start = make_label("", font_size=None, color=MUTED, height_dp=20)
-        self.axis_end = make_label("", font_size=None, color=MUTED, halign="right",
+        self.axis_start = make_label("", font_size=sp(12), color=MUTED, height_dp=20)
+        self.axis_end = make_label("", font_size=sp(12), color=MUTED, halign="right",
                                    height_dp=20)
         dates_row.add_widget(self.axis_start)
         dates_row.add_widget(self.axis_end)
@@ -96,8 +97,11 @@ class ChartScreen(Screen):
                                         color=CHIP, height_dp=48))
         controls.add_widget(make_button("+", on_release=lambda *_: self.chart.zoom(1.0 / ZOOM_STEP),
                                         color=CHIP, height_dp=48))
+        controls.add_widget(make_button("Forecast",
+                                        on_release=lambda *_: self.chart.focus_forecast(),
+                                        color=CHIP, height_dp=48, font_size=sp(14)))
         controls.add_widget(make_button("Reset", on_release=lambda *_: self.chart.reset_view(),
-                                        color=CHIP, height_dp=48))
+                                        color=CHIP, height_dp=48, font_size=sp(14)))
         panel.add_widget(controls)
 
         root.add_widget(panel)
@@ -117,13 +121,14 @@ class ChartScreen(Screen):
             return
 
         attrs = forecast.attrs
-        recent = attrs["recent_series"]
+        recent = attrs["recent_series"]          # up to 30 days of closes
         self._timestamps = list(recent["timestamp"]) + list(forecast["timestamp"])
         self.chart.set_series(
             recent["close"].tolist(),
             forecast["predicted_close"].tolist(),
             forecast["lower"].tolist(),
             forecast["upper"].tolist(),
+            focus_bars=FOCUS_BARS,
         )
 
         pct = attrs.get("pct_change_7d")

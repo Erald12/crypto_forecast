@@ -4,17 +4,23 @@ Price and 7-day forecast chart with zoom and pan.
 ForecastChart has two uses:
   * Preview (default): fixed height, drawn only, used on the dashboard and detail screens.
   * Interactive (interactive=True, fill=True): fills its parent. Drag to pan, pinch to zoom.
-    The zoom buttons in ChartScreen call zoom() and reset_view().
+    The zoom buttons in ChartScreen call zoom(), focus_forecast() and reset_view().
 
 The visible window is stored in bar-index units. The y-axis is fitted to the
-visible prices, so zooming in shows the detail. Every point is clamped to the
-plot rectangle, so nothing draws outside the chart.
+visible prices and the visible confidence band, so zooming in shows the detail
+and the band keeps its real shape. Every point is clamped to the plot
+rectangle, so nothing draws outside the chart.
+
+History: the forecaster supplies up to CHART_HISTORY_BARS of closes. Previews
+show only the last PREVIEW_HISTORY_BARS. The expanded chart opens on the last
+`focus_bars` of history plus the whole forecast, and can be zoomed out or
+panned back through the rest.
 """
 
 import math
 
 from kivy.graphics import Color, Ellipse, Line, Mesh
-from kivy.metrics import dp
+from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.widget import Widget
 
@@ -30,17 +36,25 @@ from app.ui.layout import (
     fmt_ts,
     make_button,
     make_label,
-    sp,
     tint,
 )
 
 PREVIEW_HEIGHT_DP = 220
+PREVIEW_HISTORY_BARS = 42   # previews show 7 days of history
 MIN_VISIBLE_BARS = 8        # most zoomed-in view: 8 bars (32 hours)
 ZOOM_STEP = 1.5             # each +/- press changes the visible span by this factor
+
+
+def _hex(color):
+    """(r, g, b, a) floats -> 'rrggbb' for label markup."""
+    return "%02x%02x%02x" % tuple(int(round(v * 255)) for v in color[:3])
+
+
+# Built from the palette so the legend can never drift from the chart colours.
 LEGEND_MARKUP = (
-    "[color=5cb8ff]Actual[/color]      "
-    "[color=45d98c]Forecast[/color]      "
-    "[color=5cb8ff]Shaded: approx. 95% range[/color]"
+    f"[color={_hex(ACCENT)}]Actual[/color]   "
+    f"[color={_hex(UP)}]Forecast[/color]   "
+    f"[color={_hex(ACCENT)}]Shaded: ~95% range[/color]"
 )
 
 
@@ -66,6 +80,7 @@ class ForecastChart(Widget):
         self.value_range = None              # (min, max) of the visible prices
         self._hist, self._pred, self._lower, self._upper = [], [], [], []
         self._view = None                    # (lo, hi) in bar units; None = full view
+        self._focus_bars = None              # history bars shown by the default view
         self._touches = {}                   # uid -> (x, y) for drag and pinch
         self._pinch_dist = None
         self._last_x = None
@@ -73,16 +88,23 @@ class ForecastChart(Widget):
 
     # -- data ----------------------------------------------------------------
 
-    def set_series(self, history, forecast, lower, upper):
+    def set_series(self, history, forecast, lower, upper, focus_bars=None):
+        """
+        Load the series. With focus_bars set, the default view shows only that
+        many bars of history plus the whole forecast; the rest is reachable by
+        zooming out or panning.
+        """
         self._hist = list(history)
         self._pred = list(forecast)
         self._lower = list(lower)
         self._upper = list(upper)
+        self._focus_bars = focus_bars
         self._view = None
-        self._redraw()
+        self._apply_default_view()
 
     def clear(self):
         self._hist, self._pred, self._lower, self._upper = [], [], [], []
+        self._focus_bars = None
         self._view = None
         self._redraw()
 
@@ -121,8 +143,22 @@ class ForecastChart(Widget):
         self._set_view(lo + delta, hi + delta)
 
     def reset_view(self):
-        self._view = None
-        self._redraw()
+        """Back to the default view (focus window, or everything if none)."""
+        self._apply_default_view()
+
+    def focus_forecast(self, history_bars=12):
+        """Zoom to the projection with a little history before it."""
+        if not self._pred or self.total_bars < 2:
+            return
+        self._set_view(max(0, len(self._hist) - history_bars), self.total_bars - 1)
+
+    def _apply_default_view(self):
+        """Open on the last `focus_bars` of history plus the whole forecast."""
+        if self._focus_bars and self._pred and len(self._hist) > self._focus_bars:
+            self._set_view(len(self._hist) - self._focus_bars, self.total_bars - 1)
+        else:
+            self._view = None
+            self._redraw()
 
     def _set_view(self, lo, hi):
         full_lo, full_hi = self._full_view()
@@ -206,11 +242,20 @@ class ForecastChart(Widget):
         if not visible_prices:
             return
 
+        has_band = (last_p >= first_p
+                    and len(self._lower) == n_pred and len(self._upper) == n_pred)
+
+        # Labels use prices only; the y-axis also fits the confidence band.
         raw_min, raw_max = min(visible_prices), max(visible_prices)
         self.value_range = (raw_min, raw_max)
-        span_y = raw_max - raw_min
-        pad = span_y * 0.08 if span_y > 0 else max(abs(raw_max) * 0.01, 1.0)
-        y_lo, y_hi = raw_min - pad, raw_max + pad
+
+        fit = list(visible_prices)
+        if has_band:
+            fit += self._lower[first_p:last_p + 1] + self._upper[first_p:last_p + 1]
+        fit_min, fit_max = min(fit), max(fit)
+        span_y = fit_max - fit_min
+        pad = span_y * 0.08 if span_y > 0 else max(abs(fit_max) * 0.01, 1.0)
+        y_lo, y_hi = fit_min - pad, fit_max + pad
 
         left, right = self.x + dp(6), self.right - dp(6)
         bottom, top = self.y + dp(8), self.top - dp(8)
@@ -238,7 +283,7 @@ class ForecastChart(Widget):
             Line(points=[now_x, bottom, now_x, top], width=dp(1))
 
             # Uncertainty band as a triangle strip.
-            if last_p >= first_p and len(self._lower) == n_pred and len(self._upper) == n_pred:
+            if has_band:
                 verts, idx = [], []
                 for k, j in enumerate(range(first_p, last_p + 1)):
                     x = px(n_hist + j)
@@ -316,20 +361,20 @@ class ChartPanel(BoxLayout):
         self.chart = ForecastChart()
 
         values_row = BoxLayout(size_hint_y=None, height=dp(20))
-        self.axis_low = make_label("", font_size=None, color=MUTED, height_dp=20)
-        self.axis_high = make_label("", font_size=None, color=MUTED, halign="right",
+        self.axis_low = make_label("", font_size=sp(12), color=MUTED, height_dp=20)
+        self.axis_high = make_label("", font_size=sp(12), color=MUTED, halign="right",
                                     height_dp=20)
         values_row.add_widget(self.axis_low)
         values_row.add_widget(self.axis_high)
 
         dates_row = BoxLayout(size_hint_y=None, height=dp(20))
-        self.axis_start = make_label("", font_size=None, color=MUTED, height_dp=20)
-        self.axis_end = make_label("", font_size=None, color=MUTED, halign="right",
+        self.axis_start = make_label("", font_size=sp(12), color=MUTED, height_dp=20)
+        self.axis_end = make_label("", font_size=sp(12), color=MUTED, halign="right",
                                    height_dp=20)
         dates_row.add_widget(self.axis_start)
         dates_row.add_widget(self.axis_end)
 
-        legend = make_label(LEGEND_MARKUP, font_size=None, color=MUTED, markup=True,
+        legend = make_label(LEGEND_MARKUP, font_size=sp(11), color=MUTED, markup=True,
                             height_dp=20)
 
         for widget in (title_row, self.chart, values_row, dates_row, legend):
@@ -344,7 +389,8 @@ class ChartPanel(BoxLayout):
                 lbl.text = ""
             return
 
-        recent = forecast.attrs["recent_series"]
+        # Previews show 7 days of history even though the forecast carries more.
+        recent = forecast.attrs["recent_series"].iloc[-PREVIEW_HISTORY_BARS:]
         self.chart.set_series(
             recent["close"].tolist(),
             forecast["predicted_close"].tolist(),
