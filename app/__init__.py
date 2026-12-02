@@ -1,0 +1,1 @@
+"""Crypto 7-day forecast dashboard package."""

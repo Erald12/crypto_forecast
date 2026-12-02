@@ -38,11 +38,17 @@ from kivy.uix.modalview import ModalView
 from kivy.uix.screenmanager import FadeTransition, Screen, ScreenManager
 from kivy.uix.scrollview import ScrollView
 
-from app import config
-from app.data.fetcher import load_history
-from app.forecasting.forecaster import Forecaster
-from app.ui.screens.asset_detail_screen import AssetDetailScreen
-from app.ui.screens.dashboard_screen import DashboardScreen
+# Import failures happen before any handler exists, so they are caught here and
+# shown on screen by ImportErrorApp instead of closing the app silently.
+_IMPORT_ERROR = None
+try:
+    from app import config
+    from app.data.fetcher import load_history
+    from app.forecasting.forecaster import Forecaster
+    from app.ui.screens.asset_detail_screen import AssetDetailScreen
+    from app.ui.screens.dashboard_screen import DashboardScreen
+except Exception:
+    _IMPORT_ERROR = traceback.format_exc()
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +80,8 @@ def log_error(context, tb_text):
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     entry = f"\n===== {stamp} | {context} =====\n{tb_text}\n"
     try:
-        target_dir = _log_dir or os.path.expanduser("~")
+        target_dir = (_log_dir or os.environ.get("ANDROID_PRIVATE")
+                      or os.path.expanduser("~"))
         path = os.path.join(target_dir, LOG_FILENAME)
         with _log_lock:
             if os.path.exists(path) and os.path.getsize(path) > LOG_MAX_BYTES:
@@ -178,7 +185,7 @@ def _system_bar_insets_dp():
 # ---------------------------------------------------------------------------
 
 class CryptoForecastApp(App):
-    title = config.APP_NAME
+    title = "Crypto Forecast"
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -399,10 +406,49 @@ class CryptoForecastApp(App):
 # Entry point
 # ---------------------------------------------------------------------------
 
+class ImportErrorApp(App):
+    """Shown instead of the dashboard when the app modules fail to import."""
+
+    title = "Crypto Forecast"
+
+    def __init__(self, details, **kwargs):
+        super().__init__(**kwargs)
+        self._details = details
+
+    def build(self):
+        try:
+            set_log_dir(self.user_data_dir)
+            log_error("startup: import failed", self._details)
+
+            root = BoxLayout(orientation="vertical", spacing=dp(10),
+                             padding=[dp(16), dp(36), dp(16), dp(36)])
+            root.add_widget(_wrapped_label("Startup failed", font_size=sp(20), bold=True))
+            root.add_widget(_wrapped_label(
+                "A module could not be loaded. The full error is below and saved "
+                "to error.log.", font_size=sp(14), color=(0.75, 0.75, 0.75, 1)))
+
+            scroll = ScrollView(do_scroll_x=False, bar_width=dp(6), size_hint=(1, 1))
+            scroll.add_widget(_wrapped_label(self._details, font_size=sp(12)))
+            root.add_widget(scroll)
+
+            row = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(10))
+            row.add_widget(Button(text="Copy", font_size=sp(16),
+                                  on_release=lambda *_: _copy_to_clipboard(self._details)))
+            root.add_widget(row)
+            return root
+        except Exception:
+            # Last resort: plain label so the window is never blank.
+            log_error("import-error screen", traceback.format_exc())
+            return _wrapped_label(self._details, font_size=sp(12))
+
+
 if __name__ == "__main__":
     _install_global_excepthook()
-    try:
-        CryptoForecastApp().run()
-    except Exception:
-        log_error("app.run", traceback.format_exc())
-        raise
+    if _IMPORT_ERROR is not None:
+        ImportErrorApp(_IMPORT_ERROR).run()
+    else:
+        try:
+            CryptoForecastApp().run()
+        except Exception:
+            log_error("app.run", traceback.format_exc())
+            raise
