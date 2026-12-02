@@ -90,6 +90,21 @@ jobs:
       - name: Remove partial numpy build
         run: rm -rf .buildozer/android/platform/build-arm64-v8a/build/other_builds/numpy
 
+      # Buildozer's SDK bootstrap can finish without installing platform 35
+      # (the build then fails with "Requested API target 35 is not available").
+      # Install it explicitly with the SDK tools preinstalled on the runner.
+      - name: Ensure Android platform 35 for Buildozer
+        run: |
+          set -euo pipefail
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          mkdir -p "$SDK_ROOT"
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          fi
+          ls "$SDK_ROOT/platforms"
+
       - name: Build debug APK
         if: env.BUILD_TYPE == 'debug'
         run: buildozer -v android debug
@@ -109,7 +124,7 @@ jobs:
           set -euo pipefail
 
           UNSIGNED=$(ls bin/*-release-unsigned.apk | head -n 1)
-          BUILD_TOOLS=$(ls -d .buildozer/android/platform/android-sdk/build-tools/* | sort -V | tail -n 1)
+          BUILD_TOOLS=$(ls -d "$HOME/.buildozer/android/platform/android-sdk/build-tools/"* | sort -V | tail -n 1)
 
           echo "$KEYSTORE_B64" | base64 --decode > release.keystore
 
