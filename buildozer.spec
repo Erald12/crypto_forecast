@@ -13,59 +13,47 @@ version = 1.0.0
 # ---------------------------------------------------------------------------
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,json,txt
-source.exclude_dirs = tests,bin,.buildozer,.github,.git,__pycache__,venv
+source.exclude_dirs = tests,bin,.buildozer,.github,.git,__pycache__,venv,.venv
 source.exclude_patterns = *.md,*.spec,*.pyc
 
 # ---------------------------------------------------------------------------
-# Python dependencies (python-for-android recipes)
+# Python dependencies (python-for-android recipes only)
 #
-# Kept lean on purpose:
-#   * matplotlib is NOT included: charts are drawn with Kivy canvas primitives.
-#   * kivy is pinned so the CI build is reproducible.
-#   * yfinance is pinned to a release that uses requests (no curl_cffi, which
-#     ships native binaries that are not available for python-for-android).
-#     Verify the pin in CI; see the notes in the workflow file.
-#
-# Recipes that may need custom p4a recipes if the build reports them missing:
-#   pandas, scikit-learn (and its scipy dependency), lxml (yfinance dependency).
+# Every package here has a python-for-android recipe, so nothing is installed
+# with pip for Android. yfinance, scikit-learn, and lxml are not used.
 # ---------------------------------------------------------------------------
-requirements = python3,kivy==2.3.0,numpy,pandas,scikit-learn,yfinance==0.2.50,requests,urllib3,certifi,charset-normalizer,idna,pytz,multitasking,platformdirs,frozendict,peewee,beautifulsoup4,html5lib,lxml
+requirements = python3,kivy==2.3.0,numpy,pandas,requests,urllib3,certifi,charset-normalizer,idna
+
+# Pin python-for-android to a release. "master" moved to Python 3.14, which
+# broke the build. Verify the tag exists with:
+#   git ls-remote --tags https://github.com/kivy/python-for-android
+p4a.branch = v2024.01.21
 
 # ---------------------------------------------------------------------------
 # Display
 # ---------------------------------------------------------------------------
 orientation = portrait
-# Keep fullscreen off so Android draws the status bar and gesture bar normally.
-# main.py pads the root container for the system bar insets.
 fullscreen = 0
 
 # ---------------------------------------------------------------------------
 # Android
 # ---------------------------------------------------------------------------
-# INTERNET for yfinance; ACCESS_NETWORK_STATE lets the app detect offline mode.
 android.permissions = INTERNET,ACCESS_NETWORK_STATE
 
-# Android 15 (API 35) target. Android 15 enables edge-to-edge for apps targeting 35.
+# Android 15 target. Native code is built against API 24 so it runs on
+# Android 7.0 and newer.
 android.api = 35
 android.minapi = 24
 android.ndk_api = 24
 
-# NDK r27 supports API 35 targets and arm64. Adjust if p4a reports a newer requirement.
-android.ndk = 27b
+# Use the NDK the pinned p4a release recommends. The build log prints it as
+# "Recommended android's NDK version by p4a is: ...". Update this line to match.
+android.ndk = 25b
 
-# Vivo Y27 is a 64-bit ARM device.
 android.archs = arm64-v8a
-
-# Accept SDK licences non-interactively in CI.
 android.accept_sdk_license = True
-
-# Data privacy: do not allow adb backup of cached market data.
 android.allow_backup = False
-
-# Logcat: show Python output and errors for the app only.
 android.logcat_filters = *:S python:D
-
-# Store app files in private storage (where error.log and the cache live).
 android.private_storage = True
 
 # ---------------------------------------------------------------------------
