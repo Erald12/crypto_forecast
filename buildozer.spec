@@ -8,6 +8,11 @@ package.name = cryptoforecast
 package.domain = com.example.cryptoforecast
 version = 1.0.0
 
+
+# App icon (launcher thumbnail) and splash screen. Both are in data/.
+icon.filename = %(source.dir)s/data/icon.png
+presplash.filename = %(source.dir)s/data/presplash.png
+
 # ---------------------------------------------------------------------------
 # Source
 # ---------------------------------------------------------------------------
@@ -51,6 +56,14 @@ android.ndk_api = 24
 android.ndk = 25b
 
 android.archs = arm64-v8a
+android.accept_sdk_license = True
+android.allow_backup = False
+android.logcat_filters = *:S python:D
+android.private_storage = True
+
+
+# Background colour behind the presplash image (matches the artwork).
+android.presplash_color = #060A14
 android.accept_sdk_license = True
 android.allow_backup = False
 android.logcat_filters = *:S python:D
