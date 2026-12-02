@@ -61,23 +61,29 @@ jobs:
           # Cython 0.29 is the version python-for-android recipes are tested against.
           python -m pip install --upgrade buildozer "cython<3.0"
 
-      - name: Cache Buildozer (SDK, NDK, and compiled recipes)
-        uses: actions/cache@v4
+      # actions/cache only saves after a successful job. Restore and save are
+      # separate steps so the save can run even when the build fails. The key
+      # includes run_id, so every run saves a new entry, and restore-keys picks
+      # the most recent one.
+      - name: Restore Buildozer cache
+        uses: actions/cache/restore@v4
         with:
           path: .buildozer
-          key: buildozer-${{ runner.os }}-v1-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-${{ runner.os }}-v2-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
           restore-keys: |
-            buildozer-${{ runner.os }}-v1-
+            buildozer-${{ runner.os }}-v2-${{ hashFiles('buildozer.spec') }}-
+            buildozer-${{ runner.os }}-v2-
 
-      - name: Cache Gradle
-        uses: actions/cache@v4
+      - name: Restore Gradle cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-v1-${{ hashFiles('buildozer.spec') }}
+          key: gradle-${{ runner.os }}-v2-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
           restore-keys: |
-            gradle-${{ runner.os }}-v1-
+            gradle-${{ runner.os }}-v2-${{ hashFiles('buildozer.spec') }}-
+            gradle-${{ runner.os }}-v2-
 
       - name: Build debug APK
         if: env.BUILD_TYPE == 'debug'
@@ -121,9 +127,27 @@ jobs:
           test -n "$(ls bin/*.apk 2>/dev/null)"
 
       - name: Upload APK artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: crypto-forecast-${{ env.BUILD_TYPE }}-arm64-v8a
           path: bin/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      # Runs even if the build failed, so the next run resumes from this point.
+      - name: Save Buildozer cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .buildozer
+          key: buildozer-${{ runner.os }}-v2-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
+
+      - name: Save Gradle cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-v2-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
