@@ -57,7 +57,8 @@ def build_features(df):
         out[f"ret_lag_{lag}"] = r1.shift(lag - 1)
 
     # --- order flow ----------------------------------------------------------
-    nan = pd.Series(np.nan, index=df.index)
+    # Built from an array: pandas on the Android build cannot broadcast a scalar into a Series.
+    nan = pd.Series(np.full(len(df), np.nan, dtype=float), index=df.index)
     taker_buy = _column(df, "taker_buy_base", nan)
     quote_volume = _column(df, "quote_volume", nan)
     trades = _column(df, "trades", nan)
