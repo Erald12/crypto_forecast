@@ -14,8 +14,13 @@ Source (same layout as https://data.binance.vision/data/spot/monthly/klines/):
      market-data API instead. The recent part is cached for a few minutes, and
      the last cached copy is reused if the network is down.
 
-Only the open time and OHLCV are kept. Candles that have not closed yet are
+The open time, OHLCV and the order-flow columns (quote volume, trade count,
+taker buy base and quote volume) are kept. Candles that have not closed yet are
 dropped, so the newest row is always a finished 4h bar.
+
+TradingView carries OHLCV only, so candles taken from it have NaN order flow
+(the features treat that as neutral). Order flow matters most on the newest
+bars, so the tail comes from the Binance API unless USE_TRADINGVIEW is True.
 
 Public API:
   load_history(symbol, start=None, end=None)   -> clean OHLCV DataFrame
@@ -46,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 BAR_MS = 4 * 3600 * 1000
 DAY_MS = 24 * 3600 * 1000
+ROW_FIELDS = 10                      # ts, open, high, low, close, volume + 4 order-flow fields
+NAN = float("nan")
 MIN_BARS = 200                       # 4h bars needed before a series is usable
 DEFAULT_HISTORY_MONTHS = 24
 FIRST_MONTH = date(2017, 7, 1)       # Binance spot has no earlier data
@@ -57,9 +64,10 @@ VISION_URL = ("https://data.binance.vision/data/spot/monthly/klines/"
 API_HOSTS = ("https://data-api.binance.vision", "https://api.binance.com")
 PAGE_LIMIT = 1000
 
-# TradingView (tvdatafeed) is tried first for the candles after the monthly
-# files. Set USE_TRADINGVIEW = False to always use the Binance API instead.
-USE_TRADINGVIEW = True
+# TradingView (tvdatafeed) can supply the candles after the monthly files, but it
+# has no order-flow data, so those bars would carry neutral flow features. Leave
+# this False to take the recent candles, with order flow, from the Binance API.
+USE_TRADINGVIEW = False
 TV_OVERLAP_BARS = 60                 # bars read back over the monthly data to align timestamps
 TV_MAX_BARS = 5000                   # most bars TradingView returns in one request
 TV_MIN_MATCHES = 10                  # overlapping candles that must agree on close price
@@ -212,7 +220,9 @@ def load_history(symbol, start=None, end=None, use_cache=True, session=None, now
             f"(need {MIN_BARS}). Choose an earlier 'From' date, or check the ticker."
         )
 
-    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume",
+                                     "quote_volume", "trades", "taker_buy_base",
+                                     "taker_buy_quote"])
     df.index = pd.to_datetime(df.pop("ts"), unit="ms")
     df = clean_ohlcv(df)
     df.attrs = {"symbol": symbol, "data_source": source,
@@ -271,6 +281,17 @@ def _to_ms(raw):
     return number * 1000
 
 
+def _flow_fields(row):
+    """Quote volume, trade count, taker buy base and quote volume (kline columns 7 to 10)."""
+    out = []
+    for i in range(7, 11):
+        try:
+            out.append(float(row[i]))
+        except (IndexError, ValueError):
+            out.append(NAN)
+    return tuple(out)
+
+
 def _parse_rows(stream):
     rows = []
     for row in csv.reader(stream):
@@ -281,7 +302,7 @@ def _parse_rows(stream):
         except ValueError:
             continue                             # header line
         rows.append((ts, float(row[1]), float(row[2]), float(row[3]),
-                     float(row[4]), float(row[5])))
+                     float(row[4]), float(row[5])) + _flow_fields(row))
     return rows
 
 
@@ -371,7 +392,7 @@ def _fetch_tradingview(symbol, anchor_rows, from_ms, until_ms, now_ms):
     for ts, o, h, lo, c, v in raw:
         ts += shift_ms
         if from_ms <= ts < until_ms and ts + BAR_MS <= now_ms:   # in range, and already closed
-            rows.append((ts, o, h, lo, c, v))
+            rows.append((ts, o, h, lo, c, v, NAN, NAN, NAN, NAN))   # TradingView has no order flow
     rows.sort()
 
     if not rows or rows[0][0] != from_ms:
@@ -423,7 +444,7 @@ def _fetch_klines(session, symbol, from_ms, until_ms, now_ms):
                     open_ms, close_ms = int(k[0]), int(k[6])
                     if close_ms < now_ms:        # skip the candle that is still forming
                         rows.append((open_ms, float(k[1]), float(k[2]),
-                                     float(k[3]), float(k[4]), float(k[5])))
+                                     float(k[3]), float(k[4]), float(k[5])) + _flow_fields(k))
                 if len(page) < PAGE_LIMIT:
                     return rows
                 cursor = int(page[-1][0]) + BAR_MS
@@ -534,8 +555,8 @@ def _read_rows(path):
         if not os.path.exists(path):
             return None
         with open(path, "r", encoding="utf-8", newline="") as fh:
-            rows = [(int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
-                    for r in csv.reader(fh) if len(r) >= 6]
+            rows = [(int(r[0]),) + tuple(float(x) for x in r[1:ROW_FIELDS])
+                    for r in csv.reader(fh) if len(r) >= ROW_FIELDS]   # 6-column caches are skipped
         return rows or None
     except (OSError, ValueError) as exc:
         logger.warning("Ignoring unreadable cache %s: %s", path, exc)
