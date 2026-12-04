@@ -24,6 +24,7 @@ from kivy.uix.screenmanager import Screen
 from app.forecasting.direction import HORIZON_LABELS, HORIZONS
 from app.forecasting.forecaster import MODEL_LABELS
 from app.ui.components.forecast_card import MetricTile
+from app.ui.components.odds_bar import OddsBar
 from app.ui.components.forecast_chart import ChartPanel
 from app.ui.odds import (
     check_lines,
@@ -115,7 +116,7 @@ class AssetDetailScreen(Screen):
         if forecast is None:
             self.content.add_widget(make_paragraph(
                 f"No forecast is available for {name} yet. "
-                "Return to the dashboard and tap Refresh Forecast.",
+                "Return to the dashboard and tap Refresh.",
                 font_size=sp(15),
             ))
             return
@@ -206,14 +207,11 @@ class AssetDetailScreen(Screen):
 
         for horizon in HORIZONS:
             result = horizon_result(direction, horizon)
-            row = BoxLayout(size_hint_y=None, height=dp(30), spacing=dp(8))
-            row.add_widget(make_label(HORIZON_LABELS[horizon], font_size=sp(14),
-                                      color=MUTED, height_dp=30))
-            call = odds_direction(result)
-            colour = UP if call > 0 else DOWN if call < 0 else TEXT
-            row.add_widget(make_label(fmt_odds_pair(result), font_size=sp(15), bold=True,
-                                      color=colour, halign="right", height_dp=30))
-            card.add_widget(row)
+            card.add_widget(make_label(HORIZON_LABELS[horizon], font_size=sp(14),
+                                       color=MUTED, height_dp=22))
+            bar = OddsBar()
+            bar.set_odds(result)
+            card.add_widget(bar)
             if result is None:
                 card.add_widget(make_paragraph(unavailable_reason(direction, horizon),
                                                font_size=sp(12), color=MUTED))

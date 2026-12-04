@@ -26,6 +26,7 @@ Module contracts this file relies on:
 """
 
 import datetime
+import json
 import os
 import sys
 import threading
@@ -40,7 +41,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.modalview import ModalView
-from kivy.uix.screenmanager import FadeTransition, Screen, ScreenManager
+from kivy.uix.screenmanager import Screen, ScreenManager, SlideTransition
 from kivy.uix.scrollview import ScrollView
 
 # Import failures happen before any handler exists, so they are caught here and
@@ -213,7 +214,7 @@ class CryptoForecastApp(App):
     # -- lifecycle ----------------------------------------------------------
 
     def build(self):
-        self.screen_manager = ScreenManager(transition=FadeTransition(duration=0.15))
+        self.screen_manager = ScreenManager(transition=SlideTransition(duration=0.22))
         self.root_container = BoxLayout(orientation="vertical",
                                         padding=[dp(12), dp(FALLBACK_TOP_DP),
                                                  dp(12), dp(FALLBACK_BOTTOM_DP)])
@@ -250,14 +251,15 @@ class CryptoForecastApp(App):
         if not self.screen_manager.has_screen("dashboard"):
             if self.forecaster is None:
                 self.forecaster = Forecaster(horizon_steps=config.FORECAST_STEPS)
+            symbols = self._saved_symbols()
             dashboard = DashboardScreen(
                 name="dashboard",
-                assets=config.ASSETS,
+                assets=symbols,
                 on_refresh=self.refresh_forecasts,
                 on_asset_selected=self.open_asset,
                 on_expand=self.open_chart,
                 default_request={
-                    "tickers": " ".join(config.ASSETS),
+                    "tickers": " ".join(symbols),
                     "start": default_start().strftime("%Y-%m"),
                     "end": "",
                 },
@@ -358,6 +360,7 @@ class CryptoForecastApp(App):
             except InputError as exc:
                 self.dashboard.show_input_error(exc)
                 return
+            self._save_symbols(self._request["symbols"])
 
             self._busy = True
             self._remove_screen("error")
@@ -375,9 +378,33 @@ class CryptoForecastApp(App):
             return {"tickers": " ".join(self._request["symbols"]),
                     "start": self._request["start"] or "",
                     "end": self._request["end"] or ""}
-        return {"tickers": " ".join(config.ASSETS),
+        return {"tickers": " ".join(self._saved_symbols()),
                 "start": default_start().strftime("%Y-%m"),
                 "end": ""}
+
+    # -- remembered tickers -------------------------------------------------
+
+    def _prefs_path(self):
+        return os.path.join(self.user_data_dir, "prefs.json")
+
+    def _saved_symbols(self):
+        """The tickers used last time, so the app opens on the user's own coins."""
+        try:
+            with open(self._prefs_path(), encoding="utf-8") as fh:
+                saved = json.load(fh).get("tickers") or []
+            symbols = parse_symbols(" ".join(saved), limit=config.MAX_TICKERS)
+            if symbols:
+                return list(symbols)
+        except Exception:
+            pass                          # no file yet, or unreadable: use the defaults
+        return list(config.ASSETS)
+
+    def _save_symbols(self, symbols):
+        try:
+            with open(self._prefs_path(), "w", encoding="utf-8") as fh:
+                json.dump({"tickers": list(symbols)}, fh)
+        except Exception:
+            log_error("save-prefs", traceback.format_exc())
 
     @staticmethod
     def _validate_request(typed):

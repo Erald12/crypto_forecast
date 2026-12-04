@@ -15,9 +15,13 @@ Crypto Prediction by Erald. Powered by Random Forest, Extra Trees and Gradient B
 
 ## Features
 
-- **Any ticker:** type one or more Binance spot tickers in the **Tickers** field
-  (for example `BTCUSDT ETHUSDT SOLUSDT`, up to 5), then tap **Load & Forecast**.
-  Switch between them with the segmented control.
+- **Opens on forecasts, not a form:** the app loads your last coins on launch and
+  shows a **Today's read** summary plus one card per coin, each with a one-line
+  verdict (for example "Leaning up this week") and an up/down odds bar.
+- **Any ticker:** tap **+** next to the coin selector, type one or more Binance spot
+  tickers (for example `BTCUSDT ETHUSDT SOLUSDT`, up to 5), then tap
+  **Apply & Forecast**. Your tickers are remembered between launches.
+  Switch between coins with the segmented control.
 - **Date range:** the **From** and **To** fields choose which history is used,
   as `YYYY-MM` or `YYYY-MM-DD`. Leave **To** blank for the latest data. The
   default is the last 24 months. A **To** date in the past shows what the
@@ -137,12 +141,14 @@ crypto_forecast/
 │   │   ├── extra_trees.py        Extra trees (NumPy)
 │   │   └── trees.py              Shared tree code for the ensembles
 │   └── ui/
-│       ├── odds.py               Text for the up/down odds (no Kivy)
+│       ├── odds.py               Odds text and one-line verdicts (no Kivy)
 │       ├── layout.py             Theme, buttons, tags, text helpers, formatting
+│       ├── motion.py             Shimmer placeholders, count-up and fade-in
 │       ├── components/
 │       │   ├── asset_selector.py Segmented BTC / ETH / BNB selector
-│       │   ├── forecast_card.py  Coin cards, sparkline, metric tiles
-│       │   └── forecast_chart.py Interactive chart and chart panel
+│       │   ├── forecast_card.py  Coin cards (verdict, odds bar, skeleton), sparkline, tiles
+│       │   ├── forecast_chart.py Interactive chart and chart panel
+│       │   └── odds_bar.py       Animated up/down odds bar
 │       └── screens/
 │           ├── dashboard_screen.py    Main screen
 │           ├── asset_detail_screen.py Per-coin details and model check

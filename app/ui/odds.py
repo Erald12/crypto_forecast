@@ -4,7 +4,7 @@ Text for the up/down odds. No Kivy imports, so it can be tested on its own.
 Each helper takes one horizon result from DirectionForecaster.analyze(), or None.
 """
 
-from app.forecasting.direction import HORIZON_LABELS, HORIZONS
+from app.forecasting.direction import HORIZON_LABELS, HORIZON_NAMES, HORIZONS
 
 MIN_BIN_BARS = 20     # reliability bins with fewer bars say nothing
 
@@ -100,3 +100,63 @@ def range_text(direction):
     if not parts:
         return ""
     return "Typical move (about 2 in 3 times): " + ", ".join(parts) + "."
+
+
+# -- one-line verdict --------------------------------------------------------
+
+_HORIZON_PHRASE = {1: "over the next 4 hours", 6: "over the next day", 42: "this week"}
+
+
+def _phrase(horizon):
+    return _HORIZON_PHRASE.get(horizon) or f"over {HORIZON_NAMES.get(horizon, 'the horizon')}"
+
+
+def verdict(direction):
+    """
+    One headline for a coin, taken from the longest horizon with a clear edge.
+    If no horizon has a clear edge, it reports the longest one as too close to call.
+
+    Returns a dict:
+      tone      +1 clear up, -1 clear down, 0 no clear edge or no odds
+      clear     True when tone is not 0
+      headline  e.g. 'Leaning up this week' or 'Too close to call this week'
+      detail    one short line on how far to trust it
+      p_up      chance of up for the chosen horizon, or None
+      horizon   the chosen horizon in bars, or None
+    """
+    results = {h: horizon_result(direction, h) for h in HORIZONS}
+    available = [h for h in sorted(HORIZONS, reverse=True) if results[h] is not None]
+    if not available:
+        return {"tone": 0, "clear": False, "headline": "No odds yet",
+                "detail": "Up/down odds are not available for this forecast.",
+                "p_up": None, "horizon": None}
+
+    chosen = next((h for h in available if results[h].get("edge_clear")), available[0])
+    result = results[chosen]
+    tone = odds_direction(result)
+    if tone > 0:
+        headline, detail = f"Leaning up {_phrase(chosen)}", "Edge held up on data the model never saw."
+    elif tone < 0:
+        headline, detail = f"Leaning down {_phrase(chosen)}", "Edge held up on data the model never saw."
+    else:
+        headline, detail = f"Too close to call {_phrase(chosen)}", "No reliable edge over a coin flip."
+    return {"tone": tone, "clear": tone != 0, "headline": headline, "detail": detail,
+            "p_up": float(result["p_up"]), "horizon": chosen}
+
+
+def summary_text(verdicts):
+    """'2 leaning up · 1 too close to call' for a list of verdict() dicts, or '' if empty."""
+    verdicts = [v for v in verdicts if v is not None and v.get("p_up") is not None]
+    if not verdicts:
+        return ""
+    up = sum(1 for v in verdicts if v["tone"] > 0)
+    down = sum(1 for v in verdicts if v["tone"] < 0)
+    flat = len(verdicts) - up - down
+    parts = []
+    if up:
+        parts.append(f"{up} leaning up")
+    if down:
+        parts.append(f"{down} leaning down")
+    if flat:
+        parts.append(f"{flat} too close to call")
+    return " \u00b7 ".join(parts)

@@ -2,19 +2,21 @@
 Dashboard screen.
 
 Layout (top to bottom, portrait):
-  fixed    header: title and live status line            (56dp)
-  fixed    Tickers field                                  (44dp)
-  fixed    From / To date fields                          (44dp)
-  fixed    segmented ticker selector                      (46dp)
-  fixed    Load & Forecast button                         (52dp)
-  scroll   focused projection chart, then one card per ticker
+  fixed    header: title, live status line, Refresh button        (56dp)
+  fixed    coin selector and a "+" chip                            (46dp)
+  fixed    customize panel (tickers, dates, Apply), collapsed by default
+  scroll   "Today's read" summary, focused projection chart, one card per ticker
+
+The data request fields live in the customize panel, so the first thing a person
+sees is forecasts, not a form. The "+" chip opens the panel, and it also opens by
+itself when main.py reports a problem with what was typed.
 
 Only the scroll area grows. Fixed rows keep their heights, and main.py applies
 the status and gesture bar clearance to the root container.
 
 The fields only collect text. main.py validates it and loads the data.
 
-Interface used by main.py:
+Interface used by main.py (unchanged):
   DashboardScreen(name, assets, on_refresh, on_asset_selected, on_expand, default_request)
       on_refresh(request) is called with {"tickers": str, "start": str, "end": str}
   set_assets(list_of_symbols)
@@ -25,21 +27,31 @@ Interface used by main.py:
 
 import datetime
 
+from kivy.animation import Animation
 from kivy.clock import Clock
 from kivy.metrics import dp, sp
+from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.screenmanager import Screen
+from kivy.uix.stencilview import StencilView
 
 from app.ui.components.asset_selector import AssetSelector
 from app.ui.components.forecast_card import ForecastCard
 from app.ui.components.forecast_chart import ChartPanel
+from app.ui.motion import fade_in
+from app.ui.odds import summary_text, verdict
 from app.ui.layout import (
+    ACCENT,
     BUTTON,
     BUTTON_BUSY,
+    CARD,
+    CARD_HI,
+    CHIP_ACTIVE,
     DOWN,
     GUTTER_DP,
     MUTED,
     TEXT,
+    apply_background,
     coin_title,
     display_name,
     make_button,
@@ -49,16 +61,52 @@ from app.ui.layout import (
     scroll_column,
 )
 
-REFRESH_LABEL = "Load & Forecast"
+REFRESH_LABEL = "Refresh"
+APPLY_LABEL = "Apply & Forecast"
 LOADING_LABEL = "Loading"
 DOT_INTERVAL_SECONDS = 0.45
 INPUT_HEIGHT_DP = 44
+APPLY_HEIGHT_DP = 48
+PANEL_GAP_DP = 8
+PANEL_HEIGHT_DP = 2 * INPUT_HEIGHT_DP + APPLY_HEIGHT_DP + 2 * PANEL_GAP_DP
+PANEL_OPEN_SECONDS = 0.22
+PANEL_CLOSE_SECONDS = 0.18
 SELECTOR_HEIGHT_DP = 46
+CARD_STAGGER_SECONDS = 0.07
+IDLE_STATUS = "Tap + to change coins or dates"
 DISCLAIMER = (
     "Statistical model output for information only, not financial advice. "
     "Forecasts of crypto prices have limited accuracy, especially several "
     "days ahead. Check the model skill on the detail screen."
 )
+
+
+class ClipBox(StencilView, BoxLayout):
+    """A BoxLayout that clips its children to its own bounds, so it can collapse to zero height."""
+
+
+class SummaryCard(BoxLayout):
+    """'Today's read': one line that sums up every loaded coin."""
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(66),
+            padding=[dp(16), dp(10), dp(16), dp(10)],
+            spacing=dp(2),
+            **kwargs,
+        )
+        apply_background(self, CARD)
+        self.caption = make_label("Today's read", font_size=sp(11), color=MUTED, height_dp=16)
+        self.line = make_label("", font_size=sp(16), bold=True, height_dp=24)
+        self.add_widget(self.caption)
+        self.add_widget(self.line)
+
+    def set_text(self, caption, line, color=TEXT):
+        self.caption.text = caption
+        self.line.text = line
+        self.line.color = color
 
 
 class DashboardScreen(Screen):
@@ -76,6 +124,7 @@ class DashboardScreen(Screen):
         self._dots_event = None
         self._last_updated = None
         self._input_error = None
+        self._panel_open = False
 
         request = default_request or {}
 
@@ -85,24 +134,48 @@ class DashboardScreen(Screen):
             padding=[dp(GUTTER_DP), 0, dp(GUTTER_DP), 0],
         )
 
-        # Header: title over a live status line.
-        header = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(56))
-        header.add_widget(make_label("Crypto Forecast", font_size=sp(24), bold=True,
+        # Header: title over a live status line, Refresh on the right.
+        header = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
+        titles = BoxLayout(orientation="vertical")
+        titles.add_widget(make_label("Crypto Forecast", font_size=sp(24), bold=True,
                                      height_dp=34))
-        self.status_label = make_label("Pick tickers and dates, then tap Load & Forecast",
-                                       font_size=sp(12), color=MUTED, height_dp=20)
-        header.add_widget(self.status_label)
+        self.status_label = make_label(IDLE_STATUS, font_size=sp(12), color=MUTED,
+                                       height_dp=20)
+        titles.add_widget(self.status_label)
+        header.add_widget(titles)
+
+        refresh_slot = AnchorLayout(anchor_x="right", anchor_y="center",
+                                    size_hint_x=None, width=dp(104))
+        self.refresh_btn = make_button(REFRESH_LABEL, on_release=self._on_refresh_pressed,
+                                       color=BUTTON, height_dp=36, font_size=sp(14))
+        self.refresh_btn.size_hint_x = None
+        self.refresh_btn.width = dp(100)
+        refresh_slot.add_widget(self.refresh_btn)
+        header.add_widget(refresh_slot)
         root.add_widget(header)
 
-        # Data request: tickers, then the date range.
-        form = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8),
-                         height=dp(2 * INPUT_HEIGHT_DP + 8))
+        # Coin selector with a "+" chip that opens the customize panel.
+        selector_row = BoxLayout(size_hint_y=None, height=dp(SELECTOR_HEIGHT_DP),
+                                 spacing=dp(8))
+        self.selector_holder = BoxLayout(size_hint_y=None, height=dp(SELECTOR_HEIGHT_DP))
+        selector_row.add_widget(self.selector_holder)
+        self.plus_btn = make_button("+", on_release=self._toggle_panel, color=CARD_HI,
+                                    height_dp=SELECTOR_HEIGHT_DP, font_size=sp(24))
+        self.plus_btn.set_fill(CARD_HI, text_color=ACCENT)
+        self.plus_btn.size_hint_x = None
+        self.plus_btn.width = dp(SELECTOR_HEIGHT_DP)
+        selector_row.add_widget(self.plus_btn)
+        root.add_widget(selector_row)
+
+        # Customize panel: tickers, date range, Apply. Collapsed until asked for.
+        self.panel = ClipBox(orientation="vertical", size_hint_y=None, height=0,
+                             opacity=0, disabled=True, spacing=dp(PANEL_GAP_DP))
         self.ticker_input = make_input(
             text=request.get("tickers", " ".join(self.assets)),
             hint="Tickers, e.g. BTCUSDT ETHUSDT",
             height_dp=INPUT_HEIGHT_DP,
         )
-        form.add_widget(self.ticker_input)
+        self.panel.add_widget(self.ticker_input)
 
         dates = BoxLayout(size_hint_y=None, height=dp(INPUT_HEIGHT_DP), spacing=dp(8))
         self.start_input = make_input(text=request.get("start", ""),
@@ -111,21 +184,18 @@ class DashboardScreen(Screen):
                                     hint="To  (blank = latest)", height_dp=INPUT_HEIGHT_DP)
         dates.add_widget(self.start_input)
         dates.add_widget(self.end_input)
-        form.add_widget(dates)
-        root.add_widget(form)
+        self.panel.add_widget(dates)
 
-        for field in (self.ticker_input, self.start_input, self.end_input):
-            field.bind(on_text_validate=self._on_refresh_pressed)
+        self.apply_btn = make_button(APPLY_LABEL, on_release=self._on_apply_pressed,
+                                     color=BUTTON, height_dp=APPLY_HEIGHT_DP)
+        self.panel.add_widget(self.apply_btn)
+        root.add_widget(self.panel)
 
-        # Selector sits in a holder so it can be rebuilt when the tickers change.
-        self.selector_holder = BoxLayout(size_hint_y=None, height=dp(SELECTOR_HEIGHT_DP))
-        root.add_widget(self.selector_holder)
-
-        self.refresh_btn = make_button(REFRESH_LABEL, on_release=self._on_refresh_pressed,
-                                       color=BUTTON, height_dp=52)
-        root.add_widget(self.refresh_btn)
+        for field in self._fields:
+            field.bind(on_text_validate=self._on_apply_pressed)
 
         scroll, self.content = scroll_column()
+        self.summary = SummaryCard()
         self.chart_panel = ChartPanel(on_expand=lambda: self._on_expand(self.focus_symbol))
         self.markets_label = make_label("Markets", font_size=sp(16), bold=True, height_dp=26)
         self.disclaimer = make_paragraph(DISCLAIMER, font_size=sp(12), color=MUTED)
@@ -135,6 +205,10 @@ class DashboardScreen(Screen):
 
         self._rebuild_assets()
         self._refresh_views()
+
+    @property
+    def _fields(self):
+        return (self.ticker_input, self.start_input, self.end_input)
 
     # -- public interface used by main.py ------------------------------------
 
@@ -153,13 +227,18 @@ class DashboardScreen(Screen):
 
     def set_busy(self, busy):
         self._busy = bool(busy)
-        self.refresh_btn.disabled = self._busy
-        for field in (self.ticker_input, self.start_input, self.end_input):
+        for button in (self.refresh_btn, self.apply_btn):
+            button.disabled = self._busy
+        for field in self._fields:
             field.disabled = self._busy
+        for card in self.cards.values():
+            card.set_loading(self._busy)
+
         if self._busy:
             self._input_error = None
             self.status_label.color = MUTED
-            self.refresh_btn.set_fill(BUTTON_BUSY, text_color=MUTED)
+            for button in (self.refresh_btn, self.apply_btn):
+                button.set_fill(BUTTON_BUSY, text_color=MUTED)
             self.status_label.text = "Downloading Binance data and training models..."
             if self._dots_event is None:
                 self._dots_event = Clock.schedule_interval(self._tick_dots,
@@ -169,20 +248,54 @@ class DashboardScreen(Screen):
                 self._dots_event.cancel()
                 self._dots_event = None
             self.refresh_btn.text = REFRESH_LABEL
-            self.refresh_btn.set_fill(BUTTON, text_color=TEXT)
+            self.apply_btn.text = APPLY_LABEL
+            for button in (self.refresh_btn, self.apply_btn):
+                button.set_fill(BUTTON, text_color=TEXT)
             self._update_status()
+        self._update_summary()
 
     def show_input_error(self, message):
-        """Show a problem with the typed tickers or dates under the title."""
+        """Show a problem with the typed tickers or dates under the title, and open the panel."""
         self._input_error = str(message)
         self.status_label.color = DOWN
         self.status_label.text = self._input_error
+        self._set_panel(True)
 
     def render(self, forecasts):
         self._forecasts = dict(forecasts)
         self._last_updated = datetime.datetime.now()
         self._refresh_views()
         self._update_status()
+        self._update_summary()
+        for index, symbol in enumerate(self.assets):
+            if symbol in self._forecasts and symbol in self.cards:
+                fade_in(self.cards[symbol], delay=index * CARD_STAGGER_SECONDS)
+
+    # -- customize panel -----------------------------------------------------
+
+    def _toggle_panel(self, *_):
+        self._set_panel(not self._panel_open, focus=True)
+
+    def _set_panel(self, open_, focus=False):
+        if open_ == self._panel_open:
+            return
+        self._panel_open = open_
+        Animation.cancel_all(self.panel)
+        if open_:
+            self.panel.disabled = False
+            Animation(height=dp(PANEL_HEIGHT_DP), opacity=1,
+                      duration=PANEL_OPEN_SECONDS, t="out_cubic").start(self.panel)
+            self.plus_btn.set_fill(CHIP_ACTIVE, text_color=TEXT)
+            if focus and not self._busy:
+                Clock.schedule_once(lambda _dt: setattr(self.ticker_input, "focus", True),
+                                    PANEL_OPEN_SECONDS)
+        else:
+            for field in self._fields:
+                field.focus = False
+            self.panel.disabled = True
+            Animation(height=0, opacity=0, duration=PANEL_CLOSE_SECONDS,
+                      t="in_cubic").start(self.panel)
+            self.plus_btn.set_fill(CARD_HI, text_color=ACCENT)
 
     # -- internals -----------------------------------------------------------
 
@@ -198,6 +311,7 @@ class DashboardScreen(Screen):
         self.cards = {symbol: ForecastCard(symbol, on_press=self._on_card_pressed)
                       for symbol in self.assets}
         self.content.clear_widgets()
+        self.content.add_widget(self.summary)
         self.content.add_widget(self.chart_panel)
         self.content.add_widget(self.markets_label)
         for card in self.cards.values():
@@ -207,15 +321,26 @@ class DashboardScreen(Screen):
     def _tick_dots(self, _dt):
         self._dots = (self._dots + 1) % 4
         self.refresh_btn.text = LOADING_LABEL + "." * self._dots
+        self.apply_btn.text = LOADING_LABEL + "." * self._dots
+
+    def _request(self):
+        return {
+            "tickers": self.ticker_input.text,
+            "start": self.start_input.text,
+            "end": self.end_input.text,
+        }
 
     def _on_refresh_pressed(self, *_):
         if self._busy:
             return
-        self._on_refresh({
-            "tickers": self.ticker_input.text,
-            "start": self.start_input.text,
-            "end": self.end_input.text,
-        })
+        self._on_refresh(self._request())
+
+    def _on_apply_pressed(self, *_):
+        if self._busy:
+            return
+        # Close first: if the text is invalid, show_input_error() reopens the panel.
+        self._set_panel(False)
+        self._on_refresh(self._request())
 
     def _on_focus_change(self, symbol):
         self.focus_symbol = symbol
@@ -235,6 +360,20 @@ class DashboardScreen(Screen):
 
         for symbol, card in self.cards.items():
             card.update(self._forecasts.get(symbol))
+        self._update_summary()
+
+    def _update_summary(self):
+        verdicts = [verdict(fc.attrs.get("direction")) for fc in self._forecasts.values()]
+        line = summary_text(verdicts)
+        if line:
+            caption = "Today's read"
+            if self._last_updated is not None:
+                caption += f" · updated {self._last_updated:%H:%M}"
+            self.summary.set_text(caption, line)
+        elif self._busy:
+            self.summary.set_text("Today's read", "Crunching the numbers...", MUTED)
+        else:
+            self.summary.set_text("Today's read", "No forecasts yet", MUTED)
 
     def _update_status(self):
         if self._input_error is not None and not self._busy:
@@ -242,6 +381,10 @@ class DashboardScreen(Screen):
             return
         self.status_label.color = MUTED
         loaded = sum(1 for s in self.assets if s in self._forecasts)
+        if loaded == 0:
+            self.status_label.text = IDLE_STATUS
+            return
+
         parts = []
         if self._last_updated is not None:
             parts.append(f"Updated {self._last_updated:%H:%M}")

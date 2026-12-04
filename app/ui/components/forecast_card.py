@@ -2,25 +2,31 @@
 Coin card for the dashboard and reusable stat tiles for the detail screen.
 
 Card layout (top to bottom):
-  badge + name + subtitle        change tag
-  big current price
+  badge + name + subtitle        7-day change tag
+  big current price (counts up to its value)
   sparkline: recent closes (solid) and 7-day projection (dashed)
-  stat row: 7-day target | last 4h bar
-  odds row: chance of up/down after 4h | 1 day | 7 days
-  footer: data source, or the first warning
+  verdict: one headline ("Leaning up this week") and how far to trust it
+  up/down odds bar for the horizon the headline is about
+  footer: the first warning, or a hint that the card opens the details
+
+While data loads, the body is swapped for shimmering placeholders of the same
+height, so nothing jumps when the numbers arrive. The full stat tiles and every
+horizon's odds live on the detail screen.
 
 Every child has an explicit height, and the card height is the sum of its
 children, so nothing overlaps or clips.
 """
 
+from kivy.animation import Animation
 from kivy.graphics import Color, Line, Mesh
 from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.widget import Widget
 
-from app.forecasting.direction import HORIZON_LABELS, HORIZONS
 from app.ui.components.forecast_chart import PREVIEW_HISTORY_BARS
-from app.ui.odds import fmt_odds, horizon_result, odds_direction
+from app.ui.components.odds_bar import BAR_HEIGHT_DP, OddsBar
+from app.ui.motion import Shimmer, count_up
+from app.ui.odds import horizon_result, verdict
 from app.ui.layout import (
     ACCENT,
     CARD,
@@ -144,18 +150,42 @@ class MetricTile(BoxLayout):
         self.value.color = color
 
 
+VERDICT_HEIGHT_DP = 38
+PRICE_HEIGHT_DP = 36
+FOOTER_HEIGHT_DP = 16
+BODY_SPACING_DP = 10
+BUSY_OPACITY = 0.6
+
+
+def _slot(slot_dp, height_dp, width_hint=1.0, radius_dp=8):
+    """A fixed-height row holding one centred Shimmer. Returns (row, shimmer)."""
+    shimmer = Shimmer(height_dp=height_dp, radius_dp=radius_dp, width_hint=width_hint)
+    row = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(slot_dp),
+                    padding=[0, dp(max(slot_dp - height_dp, 0) / 2.0)])
+    row.add_widget(shimmer)
+    return row, shimmer
+
+
+def _column(spacing_dp=BODY_SPACING_DP):
+    box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(spacing_dp))
+    box.bind(minimum_height=box.setter("height"))
+    return box
+
+
 class ForecastCard(BoxLayout):
     def __init__(self, symbol, on_press=None, **kwargs):
         super().__init__(
             orientation="vertical",
             size_hint_y=None,
             padding=dp(16),
-            spacing=dp(10),
+            spacing=dp(12),
             **kwargs,
         )
         self.symbol = symbol
         self._on_press = on_press
         self._down_pos = None
+        self._has_data = False
+        self._loading = False
         apply_background(self, CARD)
         self.bind(minimum_height=self.setter("height"))
 
@@ -180,55 +210,110 @@ class ForecastCard(BoxLayout):
         top.add_widget(self.change_tag)
         self.add_widget(top)
 
-        # Row 2: big price.
-        self.price_label = make_label("--", font_size=sp(26), bold=True, height_dp=34)
-        self.add_widget(self.price_label)
+        # Body: real content or the loading skeleton, never both.
+        self.holder = _column(0)
+        self.add_widget(self.holder)
+        self.content_box = self._build_content()
+        self.skeleton_box, self._shimmers = self._build_skeleton()
+        self.holder.add_widget(self.content_box)
 
-        # Row 3: sparkline.
+    # -- construction ----------------------------------------------------------
+
+    def _build_content(self):
+        box = _column()
+        self.price_label = make_label("--", font_size=sp(28), bold=True,
+                                      height_dp=PRICE_HEIGHT_DP)
+        box.add_widget(self.price_label)
+
         self.sparkline = Sparkline()
-        self.add_widget(self.sparkline)
+        box.add_widget(self.sparkline)
 
-        # Row 4: stat tiles.
-        stats = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(8))
-        self.target_tile = MetricTile("7-day target", height_dp=54)
-        self.bar_tile = MetricTile("Last 4h bar", height_dp=54)
-        stats.add_widget(self.target_tile)
-        stats.add_widget(self.bar_tile)
-        self.add_widget(stats)
+        verdict_box = BoxLayout(orientation="vertical", size_hint_y=None,
+                                height=dp(VERDICT_HEIGHT_DP))
+        self.verdict_label = make_label("No forecast yet", font_size=sp(15), bold=True,
+                                        height_dp=22)
+        self.verdict_detail = make_label("Tap Refresh to load.", font_size=sp(11),
+                                         color=MUTED, height_dp=16)
+        verdict_box.add_widget(self.verdict_label)
+        verdict_box.add_widget(self.verdict_detail)
+        box.add_widget(verdict_box)
 
-        # Row 5: chance of up or down. Coloured only when the edge is clear.
-        odds = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(8))
-        self.odds_tiles = {}
-        for horizon in HORIZONS:
-            tile = MetricTile(HORIZON_LABELS[horizon], height_dp=54)
-            self.odds_tiles[horizon] = tile
-            odds.add_widget(tile)
-        self.add_widget(odds)
+        self.odds_bar = OddsBar()
+        box.add_widget(self.odds_bar)
 
-        # Row 6: footer.
-        self.footer = make_label("Loading...", font_size=sp(11), color=MUTED, height_dp=16)
-        self.add_widget(self.footer)
+        self.footer = make_label("", font_size=sp(11), color=MUTED, height_dp=FOOTER_HEIGHT_DP)
+        box.add_widget(self.footer)
+        return box
+
+    def _build_skeleton(self):
+        """Placeholders with the same total height as the content."""
+        box = _column()
+        rows = [
+            _slot(PRICE_HEIGHT_DP, 24, width_hint=0.45),
+            _slot(SPARKLINE_HEIGHT_DP, SPARKLINE_HEIGHT_DP, radius_dp=10),
+            _slot(VERDICT_HEIGHT_DP, 18, width_hint=0.7),
+            _slot(BAR_HEIGHT_DP, 10, radius_dp=5),
+            _slot(FOOTER_HEIGHT_DP, 8, width_hint=0.3, radius_dp=4),
+        ]
+        shimmers = []
+        for row, shimmer in rows:
+            box.add_widget(row)
+            shimmers.append(shimmer)
+        return box, shimmers
+
+    # -- loading state ---------------------------------------------------------
+
+    def set_loading(self, loading):
+        """Skeleton while the first data loads; a gentle dim while a refresh replaces old data."""
+        self._loading = bool(loading)
+        if self._loading and not self._has_data:
+            self._show(self.skeleton_box)
+            for shimmer in self._shimmers:
+                shimmer.start()
+        else:
+            self._stop_shimmer()
+            self._show(self.content_box)
+        dim = self._loading and self._has_data
+        Animation.cancel_all(self, "opacity")
+        Animation(opacity=BUSY_OPACITY if dim else 1.0, duration=0.2).start(self)
+
+    def _stop_shimmer(self):
+        for shimmer in self._shimmers:
+            shimmer.stop()
+
+    def _show(self, box):
+        if self.holder.children and self.holder.children[0] is box:
+            return
+        self.holder.clear_widgets()
+        self.holder.add_widget(box)
 
     # -- data ---------------------------------------------------------------
 
     def update(self, forecast):
         if forecast is None:
-            self.price_label.text = "--"
+            self._has_data = False
             self.change_tag.set_fill(CARD_HI, text_color=MUTED)
             self.change_tag.text = "No forecast"
+            count_up(self.price_label, None, fmt_price)
             self.sparkline.clear()
-            self.target_tile.set_value("--")
-            self.bar_tile.set_value("--")
-            for tile in self.odds_tiles.values():
-                tile.set_value("--")
-            self.footer.text = "Tap Refresh Forecast to load."
-            self.footer.color = MUTED
+            self.verdict_label.text = "No forecast yet"
+            self.verdict_label.color = MUTED
+            self.verdict_detail.text = "Tap Refresh to load."
+            self.odds_bar.set_odds(None, animate=False)
+            self.footer.text = ""
+            if not self._loading:
+                self._stop_shimmer()
+                self._show(self.content_box)
             return
+
+        self._has_data = True
+        self._stop_shimmer()
+        self._show(self.content_box)
 
         a = forecast.attrs
         pct = a.get("pct_change_7d")
         colour = change_color(pct)
-        self.price_label.text = fmt_price(a.get("last_price"))
+        count_up(self.price_label, a.get("last_price"), fmt_price)
         self.change_tag.text = f"7d {fmt_pct(pct)}"
         self.change_tag.set_fill(tint(colour, 0.16), text_color=colour)
 
@@ -238,24 +323,20 @@ class ForecastCard(BoxLayout):
         projection = forecast["predicted_close"].tolist()
         self.sparkline.set_values(recent, projection)
 
-        self.target_tile.set_value(fmt_price(a.get("expected_price_7d")), colour)
-        self.bar_tile.set_value(fmt_ts(a.get("last_timestamp"), short=True))
-
         direction = a.get("direction")
-        for horizon, tile in self.odds_tiles.items():
-            result = horizon_result(direction, horizon)
-            call = odds_direction(result)
-            tile.set_value(fmt_odds(result) if result else "n/a",
-                           UP if call > 0 else DOWN if call < 0 else MUTED)
+        call = verdict(direction)
+        self.verdict_label.text = call["headline"]
+        self.verdict_label.color = UP if call["tone"] > 0 else DOWN if call["tone"] < 0 else TEXT
+        self.verdict_detail.text = call["detail"]
+        shown = horizon_result(direction, call["horizon"]) if call["horizon"] else None
+        self.odds_bar.set_odds(shown)
 
         warnings = a.get("warnings") or []
-        source = a.get("data_source", "unknown")
-        model = a.get("model_label")
         if warnings:
-            self.footer.text = f"{source} · {warnings[0]}"
+            self.footer.text = warnings[0]
             self.footer.color = WARN
         else:
-            self.footer.text = f"{model} · {source}" if model else f"Source: {source}"
+            self.footer.text = "Tap for details"
             self.footer.color = MUTED
 
     # -- tap detection (drags never count as taps) -----------------------------
