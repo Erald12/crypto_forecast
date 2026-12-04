@@ -47,15 +47,26 @@ For each coin, on every refresh:
 1. **Fetch.** The 4-hour candles come from Binance. Every complete month in
    the chosen range is downloaded from
    `data.binance.vision/data/spot/monthly/klines/<TICKER>/4h/` and kept on the
-   device (only the time and open, high, low, close, volume are used). The
-   newest candles, from the end of the last monthly file to now, are read from
-   Binance's public market-data API, the same BINANCE series TradingView shows.
-   The candle that is still forming is dropped.
+   device (time, OHLCV, and the order-flow columns: quote volume, trade count,
+   taker buy volume). The newest candles, from the end of the last monthly file
+   to now, are read from Binance's public market-data API, which has the same
+   columns. The candle that is still forming is dropped.
+
+   Optionally (`USE_TRADINGVIEW = True` in `app/data/fetcher.py`) the newest
+   candles come from TradingView's BINANCE chart through `tvdatafeed`, lined up
+   with the monthly candles on closing price. TradingView has no order flow, so
+   those bars get neutral flow features; with the default (`False`) the order
+   flow is available up to the latest bar.
 2. **Clean.** Duplicates and bad values are removed, and only short gaps are
    filled.
-3. **Engineer features.** Lagged returns, momentum, moving-average gaps,
-   volatility, ATR, RSI, volume ratio, and cyclical hour and day-of-week features.
-   Each feature uses only data available at its bar, so there is no look-ahead.
+3. **Engineer features.** No moving averages, RSI, momentum or ATR. The
+   features describe what the market is doing in each bar: recent returns,
+   taker buy share and net flow, trade count and trade size, the close against
+   the bar's VWAP, candle shape (close location and wick lengths),
+   Garman-Klass volatility, the volume shock, and cyclical hour and
+   day-of-week. Each feature uses only data available at its bar, so there is
+   no look-ahead. Predicted bars in the 7-day rollout carry neutral order flow,
+   so those features inform the first steps and fade to neutral after.
 4. **Compare models.** Each model is trained on the first 85% of the history and
    tested on the last 15%. Skill is measured against a zero-change baseline.
 5. **Forecast.** The chosen model is retrained on all the data and rolled forward
@@ -79,14 +90,15 @@ crypto_forecast/
 ├── tools/
 │   └── build_binance_4h.py       Optional: build one CSV of 4h history (monthly zips + TradingView)
 ├── tests/
-│   └── test_fetcher.py           Data loader tests with fake Binance responses
+│   ├── test_fetcher.py           Data loader tests with fake Binance responses
+│   └── test_features.py          Feature tests (no look-ahead, neutral flow) and forecast runs
 ├── app/
 │   ├── config.py                 Default tickers, ticker limit, forecast steps, colours
 │   ├── data/
-│   │   ├── fetcher.py            Binance monthly zips + recent candles, input parsing, cache
+│   │   ├── fetcher.py            Binance monthly zips + recent candles (API or TradingView), cache
 │   │   └── cleaner.py            OHLCV cleaning and gap handling
 │   ├── forecasting/
-│   │   ├── features.py           Technical features
+│   │   ├── features.py           Order-flow and candle features
 │   │   ├── forecaster.py         Model comparison, selection, and 7-day rollout
 │   │   ├── gradient_boosting.py  Gradient boosting (NumPy)
 │   │   ├── random_forest.py      Random forest (NumPy)
