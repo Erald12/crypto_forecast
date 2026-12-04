@@ -19,6 +19,7 @@ from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.textinput import TextInput
 
 # -- palette ----------------------------------------------------------------
 
@@ -45,19 +46,43 @@ TILE_RADIUS_DP = 12
 BUTTON_RADIUS_DP = 14
 SECTION_GAP_DP = 14
 
-COIN_NAMES = {"BTC-USD": "BTC", "ETH-USD": "ETH", "BNB-USD": "BNB"}
-COIN_TITLES = {"BTC-USD": "Bitcoin", "ETH-USD": "Ethereum", "BNB-USD": "BNB"}
+COIN_TITLES = {
+    "BTC": "Bitcoin", "ETH": "Ethereum", "BNB": "BNB", "SOL": "Solana",
+    "XRP": "XRP", "ADA": "Cardano", "DOGE": "Dogecoin", "TRX": "TRON",
+    "LINK": "Chainlink", "AVAX": "Avalanche", "DOT": "Polkadot", "LTC": "Litecoin",
+}
+# Quote assets Binance pairs end with, tried longest first.
+QUOTE_ASSETS = sorted(
+    ("USDT", "USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "EUR", "TRY", "BRL",
+     "BTC", "ETH", "BNB", "USD"),
+    key=len, reverse=True,
+)
 
 
 # -- formatting -------------------------------------------------------------
 
+def split_symbol(symbol):
+    """'BTCUSDT' -> ('BTC', 'USDT'). 'ETH-USD' -> ('ETH', 'USD'). Unknown quote -> (symbol, '')."""
+    text = str(symbol).upper().replace("-", "").replace("/", "")
+    for quote in QUOTE_ASSETS:
+        if text.endswith(quote) and len(text) > len(quote):
+            return text[:-len(quote)], quote
+    return text, ""
+
+
 def display_name(symbol):
-    """'BTC-USD' -> 'BTC'."""
-    return COIN_NAMES.get(symbol, str(symbol).split("-")[0])
+    """'BTCUSDT' -> 'BTC'."""
+    return split_symbol(symbol)[0]
 
 
 def coin_title(symbol):
-    return COIN_TITLES.get(symbol, display_name(symbol))
+    return COIN_TITLES.get(display_name(symbol), display_name(symbol))
+
+
+def pair_label(symbol):
+    """'BTCUSDT' -> 'BTC / USDT'."""
+    base, quote = split_symbol(symbol)
+    return f"{base} / {quote or 'USD'}"
 
 
 def fmt_price(value):
@@ -65,7 +90,9 @@ def fmt_price(value):
         return "--"
     if abs(value) >= 1:
         return f"${value:,.2f}"
-    return f"${value:,.4f}"
+    if abs(value) >= 0.01:
+        return f"${value:,.4f}"
+    return f"${value:.8f}"
 
 
 def fmt_pct(value):
@@ -240,6 +267,31 @@ def make_button(text, on_release, color=BUTTON, height_dp=48, font_size=None):
     """Primary-style rounded button. Same signature as before, so callers keep working."""
     return RoundButton(text=text, on_release=on_release, color=color,
                        height_dp=height_dp, font_size=font_size)
+
+
+# -- text input --------------------------------------------------------------
+
+def make_input(text="", hint="", height_dp=44, font_size=None):
+    """Single-line text field in the app's dark style, with an explicit height."""
+    return TextInput(
+        text=text,
+        hint_text=hint,
+        multiline=False,
+        write_tab=False,
+        size_hint_y=None,
+        height=dp(height_dp),
+        font_size=font_size or sp(15),
+        foreground_color=TEXT,
+        hint_text_color=MUTED,
+        cursor_color=ACCENT,
+        selection_color=(0.25, 0.52, 1.00, 0.35),
+        background_normal="",
+        background_active="",
+        background_disabled_normal="",
+        background_color=CARD_HI,
+        disabled_foreground_color=MUTED,
+        padding=[dp(12), dp(12), dp(12), dp(0)],
+    )
 
 
 # -- scrolling ---------------------------------------------------------------
