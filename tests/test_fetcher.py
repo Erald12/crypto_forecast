@@ -13,6 +13,7 @@ import zipfile
 from datetime import date, datetime, timezone
 
 import numpy as np
+import pandas as pd
 import requests
 
 from app.data import fetcher
@@ -118,12 +119,15 @@ class LoadHistoryTests(unittest.TestCase):
         self._old = fetcher.CACHE_DIR
         self._old_backoff = fetcher.BACKOFF_SECONDS
         fetcher.BACKOFF_SECONDS = (0, 0, 0)          # no waiting between retries in tests
+        self._old_use_tv, self._old_tv_history = fetcher.USE_TRADINGVIEW, fetcher._tv_history
+        fetcher.USE_TRADINGVIEW = False              # API path by default; no real TradingView calls
         self._tmp = tempfile.TemporaryDirectory()
         fetcher.set_cache_dir(self._tmp.name)
 
     def tearDown(self):
         fetcher.set_cache_dir(self._old)
         fetcher.BACKOFF_SECONDS = self._old_backoff
+        fetcher.USE_TRADINGVIEW, fetcher._tv_history = self._old_use_tv, self._old_tv_history
         self._tmp.cleanup()
 
     def load(self, session, **kw):
@@ -200,6 +204,107 @@ class LoadHistoryTests(unittest.TestCase):
     def test_future_end_is_clamped(self):
         df = self.load(FakeSession(), end="2030-01")
         self.assert_complete(df)
+
+
+class TradingViewTailTests(unittest.TestCase):
+    """Candles after the monthly files come from tvdatafeed, the API is the fallback."""
+
+    def setUp(self):
+        self._old = fetcher.CACHE_DIR
+        self._old_use_tv, self._old_tv_history = fetcher.USE_TRADINGVIEW, fetcher._tv_history
+        self._tmp = tempfile.TemporaryDirectory()
+        fetcher.set_cache_dir(self._tmp.name)
+        fetcher.USE_TRADINGVIEW = True
+        self.tv_calls = []
+
+    def tearDown(self):
+        fetcher.set_cache_dir(self._old)
+        fetcher.USE_TRADINGVIEW, fetcher._tv_history = self._old_use_tv, self._old_tv_history
+        self._tmp.cleanup()
+
+    def fake_tv(self, hour_offset=0, close_scale=1.0, drop=()):
+        """Like tvdatafeed: naive datetimes in local time, newest bar still forming."""
+        def history(symbol, n_bars):
+            self.tv_calls.append((symbol, n_bars))
+            stamps = [ts for ts in STAMPS if ts not in drop][-n_bars:]
+            data = {"symbol": ["BINANCE:" + symbol] * len(stamps),
+                    "open": [TRUTH[t][0] for t in stamps], "high": [TRUTH[t][1] for t in stamps],
+                    "low": [TRUTH[t][2] for t in stamps],
+                    "close": [TRUTH[t][3] * close_scale for t in stamps],
+                    "volume": [TRUTH[t][4] for t in stamps]}
+            index = [datetime.fromtimestamp(t / 1000 + hour_offset * 3600) for t in stamps]
+            return pd.DataFrame(data, index=pd.DatetimeIndex(index, name="datetime"))
+        fetcher._tv_history = history
+
+    def load(self, session, **kw):
+        kw.setdefault("start", "2026-01")
+        return fetcher.load_history("btcusdt", session=session, now=NOW, **kw)
+
+    def assert_complete(self, df):
+        expected = [ts for ts in STAMPS if FIRST_BAR <= ts <= LAST_CLOSED]
+        got = [int(t.replace(tzinfo=timezone.utc).timestamp() * 1000) for t in df.index]
+        self.assertEqual(got, expected)
+        self.assertTrue(np.allclose(df["close"].to_numpy(), [TRUTH[ts][3] for ts in expected]))
+
+    def test_tail_comes_from_tradingview(self):
+        self.fake_tv()
+        s = FakeSession()
+        df = self.load(s)
+        self.assert_complete(df)                     # no gap, no duplicate, forming bar dropped
+        self.assertEqual(df.attrs["data_source"], "binance-vision+tradingview")
+        self.assertEqual(s.api_calls, [])
+        self.assertLessEqual(self.tv_calls[0][1], fetcher.TV_MAX_BARS)
+
+    def test_whole_hour_offset_is_corrected(self):
+        self.fake_tv(hour_offset=3)
+        df = self.load(FakeSession())
+        self.assert_complete(df)
+        self.assertEqual(df.attrs["data_source"], "binance-vision+tradingview")
+
+    def test_not_installed_falls_back_to_api(self):
+        def missing(symbol, n_bars):
+            raise ImportError("No module named 'tvDatafeed'")
+        fetcher._tv_history = missing
+        s = FakeSession()
+        df = self.load(s)
+        self.assert_complete(df)
+        self.assertEqual(df.attrs["data_source"], "binance-vision+api")
+        self.assertEqual(len(s.api_calls), 1)
+
+    def test_empty_answer_falls_back_to_api(self):
+        fetcher._tv_history = lambda symbol, n_bars: None
+        df = self.load(FakeSession())
+        self.assertEqual(df.attrs["data_source"], "binance-vision+api")
+
+    def test_prices_that_do_not_match_fall_back_to_api(self):
+        self.fake_tv(close_scale=1.01)               # not the same candles as the monthly files
+        s = FakeSession()
+        df = self.load(s)
+        self.assert_complete(df)                     # the API candles are used instead
+        self.assertEqual(df.attrs["data_source"], "binance-vision+api")
+
+    def test_gap_in_tradingview_falls_back_to_api(self):
+        self.fake_tv(drop={ms(2026, 12, 2)})
+        df = self.load(FakeSession())
+        self.assert_complete(df)
+        self.assertEqual(df.attrs["data_source"], "binance-vision+api")
+
+    def test_no_monthly_anchor_skips_tradingview(self):
+        self.fake_tv()
+        # A range inside the current month has no monthly candles to line up with,
+        # so the candles come from the API (and there are too few of them to use).
+        with self.assertRaises(fetcher.DataUnavailableError):
+            self.load(FakeSession(), start="2026-12")
+        self.assertEqual(self.tv_calls, [])
+
+    def test_cached_tail_keeps_its_source(self):
+        self.fake_tv()
+        self.load(FakeSession())
+        self.tv_calls.clear()
+        df = self.load(FakeSession())
+        self.assert_complete(df)
+        self.assertEqual(self.tv_calls, [])          # served from the fresh cache
+        self.assertEqual(df.attrs["data_source"], "binance-vision+tradingview")
 
 
 if __name__ == "__main__":
