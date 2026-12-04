@@ -23,9 +23,12 @@ Interface used by main.py (unchanged):
   set_busy(bool)
   show_input_error(message)
   render({symbol: forecast_df})
-  set_claude_active(bool)       green dot on the Claude logo button
+  set_claude_state(has_key, enabled, masked)   Claude key row: hint text and ON/OFF switch
+  set_claude_note(text)                        short Claude result shown in the status line
+  clear_api_key()                              empties the key field once main.py has saved it
 
-Optional: on_claude() is called when the Claude logo is tapped. Without it the button is hidden.
+The customize panel also holds the optional Anthropic API key and a "Claude: ON/OFF" switch.
+on_refresh(request) then carries "api_key" (text typed, may be blank) and "claude_enabled".
 """
 
 import datetime
@@ -39,7 +42,6 @@ from kivy.uix.screenmanager import Screen
 from kivy.uix.stencilview import StencilView
 
 from app.ui.components.asset_selector import AssetSelector
-from app.ui.components.claude_button import ClaudeButton
 from app.ui.components.forecast_card import ForecastCard
 from app.ui.components.forecast_chart import ChartPanel
 from app.ui.motion import fade_in
@@ -55,6 +57,7 @@ from app.ui.layout import (
     GUTTER_DP,
     MUTED,
     TEXT,
+    UP,
     apply_background,
     coin_title,
     display_name,
@@ -72,13 +75,15 @@ DOT_INTERVAL_SECONDS = 0.45
 INPUT_HEIGHT_DP = 44
 APPLY_HEIGHT_DP = 48
 PANEL_GAP_DP = 8
-PANEL_HEIGHT_DP = 2 * INPUT_HEIGHT_DP + APPLY_HEIGHT_DP + 2 * PANEL_GAP_DP
+PANEL_HEIGHT_DP = 3 * INPUT_HEIGHT_DP + APPLY_HEIGHT_DP + 3 * PANEL_GAP_DP
 PANEL_OPEN_SECONDS = 0.22
 PANEL_CLOSE_SECONDS = 0.18
 SELECTOR_HEIGHT_DP = 46
 RANGE_HEIGHT_DP = 32
 CARD_STAGGER_SECONDS = 0.07
 IDLE_STATUS = "Tap + to change coins or dates"
+KEY_HINT = "Claude API key (optional, sk-ant-...)"
+TOGGLE_WIDTH_DP = 104
 DISCLAIMER = (
     "Statistical model output for information only, not financial advice. "
     "Forecasts of crypto prices have limited accuracy, especially several "
@@ -128,7 +133,7 @@ class SummaryCard(BoxLayout):
 
 class DashboardScreen(Screen):
     def __init__(self, assets, on_refresh, on_asset_selected, on_expand=None,
-                 default_request=None, on_claude=None, **kwargs):
+                 default_request=None, **kwargs):
         super().__init__(**kwargs)
         self.assets = list(assets)
         self.focus_symbol = self.assets[0]
@@ -142,6 +147,9 @@ class DashboardScreen(Screen):
         self._last_updated = None
         self._input_error = None
         self._panel_open = False
+        self._claude_on = False
+        self._claude_saved = False
+        self._claude_note = ""
 
         request = default_request or {}
 
@@ -160,16 +168,6 @@ class DashboardScreen(Screen):
                                        height_dp=20)
         titles.add_widget(self.status_label)
         header.add_widget(titles)
-
-        # Claude logo: opens the window where the API key is entered (optional feature).
-        self.claude_btn = None
-        if on_claude is not None:
-            claude_slot = AnchorLayout(anchor_x="right", anchor_y="center",
-                                       size_hint_x=None, width=dp(48))
-            self.claude_btn = ClaudeButton()
-            self.claude_btn.bind(on_release=lambda *_: on_claude())
-            claude_slot.add_widget(self.claude_btn)
-            header.add_widget(claude_slot)
 
         refresh_slot = AnchorLayout(anchor_x="right", anchor_y="center",
                                     size_hint_x=None, width=dp(104))
@@ -219,6 +217,19 @@ class DashboardScreen(Screen):
         dates.add_widget(self.end_input)
         self.panel.add_widget(dates)
 
+        # Optional Claude: API key (masked) and an ON/OFF switch.
+        key_row = BoxLayout(size_hint_y=None, height=dp(INPUT_HEIGHT_DP), spacing=dp(8))
+        self.key_input = make_input(hint=KEY_HINT, height_dp=INPUT_HEIGHT_DP)
+        self.key_input.password = True
+        self.claude_toggle = make_button("Claude: OFF", on_release=self._toggle_claude,
+                                         color=CARD_HI, height_dp=INPUT_HEIGHT_DP,
+                                         font_size=sp(13))
+        self.claude_toggle.size_hint_x = None
+        self.claude_toggle.width = dp(TOGGLE_WIDTH_DP)
+        key_row.add_widget(self.key_input)
+        key_row.add_widget(self.claude_toggle)
+        self.panel.add_widget(key_row)
+
         self.apply_btn = make_button(APPLY_LABEL, on_release=self._on_apply_pressed,
                                      color=BUTTON, height_dp=APPLY_HEIGHT_DP)
         self.panel.add_widget(self.apply_btn)
@@ -226,9 +237,11 @@ class DashboardScreen(Screen):
 
         for field in self._fields:
             field.bind(on_text_validate=self._on_apply_pressed)
+        self.key_input.bind(text=self._on_key_text)
         self.start_input.bind(text=self._update_range_text)
         self.end_input.bind(text=self._update_range_text)
         self._update_range_text()
+        self._update_claude_toggle()
 
         scroll, self.content = scroll_column()
         self.summary = SummaryCard()
@@ -244,7 +257,7 @@ class DashboardScreen(Screen):
 
     @property
     def _fields(self):
-        return (self.ticker_input, self.start_input, self.end_input)
+        return (self.ticker_input, self.start_input, self.end_input, self.key_input)
 
     # -- public interface used by main.py ------------------------------------
 
@@ -261,15 +274,27 @@ class DashboardScreen(Screen):
         self._refresh_views()
         self._update_status()
 
-    def set_claude_active(self, active):
-        """Show a green dot on the Claude button while Claude features are switched on."""
-        if self.claude_btn is not None:
-            self.claude_btn.set_active(active)
+    def set_claude_state(self, has_key, enabled, masked=""):
+        """Called by main.py: whether a key is saved, whether Claude is on, and the masked key."""
+        self._claude_saved = bool(has_key)
+        self._claude_on = bool(enabled) and bool(has_key)
+        self.key_input.hint_text = (f"Saved {masked} (paste to replace)"
+                                    if has_key else KEY_HINT)
+        self._update_claude_toggle()
+
+    def set_claude_note(self, text):
+        """Short Claude result (or error) for the status line."""
+        self._claude_note = str(text or "")
+        self._update_status()
+
+    def clear_api_key(self):
+        self.key_input.text = ""
 
     def set_busy(self, busy):
         self._busy = bool(busy)
         for button in (self.refresh_btn, self.apply_btn):
             button.disabled = self._busy
+        self.claude_toggle.disabled = self._busy or not self._claude_available()
         for field in self._fields:
             field.disabled = self._busy
         for card in self.cards.values():
@@ -374,7 +399,33 @@ class DashboardScreen(Screen):
             "tickers": self.ticker_input.text,
             "start": self.start_input.text,
             "end": self.end_input.text,
+            "api_key": self.key_input.text,
+            "claude_enabled": self._claude_on,
         }
+
+    # -- Claude switch -------------------------------------------------------
+
+    def _claude_available(self):
+        """Claude can be switched on once a key is saved or typed."""
+        return self._claude_saved or bool(self.key_input.text.strip())
+
+    def _on_key_text(self, *_):
+        if self.key_input.text.strip() and not self._claude_saved:
+            self._claude_on = True            # typing a first key switches Claude on
+        self._update_claude_toggle()
+
+    def _toggle_claude(self, *_):
+        if self._busy or not self._claude_available():
+            return
+        self._claude_on = not self._claude_on
+        self._update_claude_toggle()
+
+    def _update_claude_toggle(self):
+        available = self._claude_available()
+        on = self._claude_on and available
+        self.claude_toggle.text = "Claude: ON" if on else "Claude: OFF"
+        self.claude_toggle.set_fill(CARD_HI, text_color=UP if on else MUTED)
+        self.claude_toggle.disabled = self._busy or not available
 
     def _on_refresh_pressed(self, *_):
         if self._busy:
@@ -436,6 +487,8 @@ class DashboardScreen(Screen):
             parts.append(f"Updated {self._last_updated:%H:%M}")
         parts.append(f"{loaded}/{len(self.assets)} loaded")
 
+        if self._claude_note:
+            parts.append(self._claude_note)
         warnings = [w for fc in self._forecasts.values()
                     for w in (fc.attrs.get("warnings") or [])]
         if warnings:
