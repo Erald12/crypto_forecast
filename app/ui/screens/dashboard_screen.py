@@ -72,6 +72,7 @@ PANEL_HEIGHT_DP = 2 * INPUT_HEIGHT_DP + APPLY_HEIGHT_DP + 2 * PANEL_GAP_DP
 PANEL_OPEN_SECONDS = 0.22
 PANEL_CLOSE_SECONDS = 0.18
 SELECTOR_HEIGHT_DP = 46
+RANGE_HEIGHT_DP = 32
 CARD_STAGGER_SECONDS = 0.07
 IDLE_STATUS = "Tap + to change coins or dates"
 DISCLAIMER = (
@@ -82,7 +83,19 @@ DISCLAIMER = (
 
 
 class ClipBox(StencilView, BoxLayout):
-    """A BoxLayout that clips its children to its own bounds, so it can collapse to zero height."""
+    """
+    A BoxLayout that clips its children to its own bounds, so it can collapse to zero height.
+
+    StencilView clips drawing only, not touches. A collapsed vertical BoxLayout stacks its
+    children upward from its bottom edge, so the hidden fields would sit on top of the
+    selector and header and swallow their taps. Touches that start outside the box are
+    therefore ignored.
+    """
+
+    def on_touch_down(self, touch):
+        if not self.collide_point(*touch.pos):
+            return False
+        return super().on_touch_down(touch)
 
 
 class SummaryCard(BoxLayout):
@@ -167,6 +180,12 @@ class DashboardScreen(Screen):
         selector_row.add_widget(self.plus_btn)
         root.add_widget(selector_row)
 
+        # Shows the date range in use, and opens the panel where it can be changed.
+        self.range_btn = make_button("", on_release=self._toggle_panel, color=CARD,
+                                     height_dp=RANGE_HEIGHT_DP, font_size=sp(12))
+        self.range_btn.set_fill(CARD, text_color=MUTED)
+        root.add_widget(self.range_btn)
+
         # Customize panel: tickers, date range, Apply. Collapsed until asked for.
         self.panel = ClipBox(orientation="vertical", size_hint_y=None, height=0,
                              opacity=0, disabled=True, spacing=dp(PANEL_GAP_DP))
@@ -193,6 +212,9 @@ class DashboardScreen(Screen):
 
         for field in self._fields:
             field.bind(on_text_validate=self._on_apply_pressed)
+        self.start_input.bind(text=self._update_range_text)
+        self.end_input.bind(text=self._update_range_text)
+        self._update_range_text()
 
         scroll, self.content = scroll_column()
         self.summary = SummaryCard()
@@ -317,6 +339,11 @@ class DashboardScreen(Screen):
         for card in self.cards.values():
             self.content.add_widget(card)
         self.content.add_widget(self.disclaimer)
+
+    def _update_range_text(self, *_):
+        start = self.start_input.text.strip() or "default"
+        end = self.end_input.text.strip() or "latest"
+        self.range_btn.text = f"Data: {start} to {end}  ·  tap to change"
 
     def _tick_dots(self, _dt):
         self._dots = (self._dots + 1) % 4
