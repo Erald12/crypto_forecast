@@ -1,9 +1,11 @@
 """
-Tests for the Claude feature assistant: the feature catalog, the settings file, the
-API client (HTTP is mocked, no real call is made) and the forecaster with extras.
+Tests for the Claude feature advisor: the feature catalog, the settings file, the
+API client (HTTP is mocked, no real call is made) and the forecaster's training loop
+with a scripted advisor.
 Run:  python -m unittest discover -s tests
 """
 
+import datetime
 import json
 import os
 import tempfile
@@ -14,11 +16,13 @@ import numpy as np
 import pandas as pd
 import requests
 
+from app import config
 from app.ai import claude_client
 from app.ai.settings import ClaudeSettings
 from app.forecasting import feature_catalog as catalog
 from app.forecasting.features import FEATURE_COLUMNS, build_features, feature_columns
 from app.forecasting.forecaster import Forecaster
+from app.forecasting.feature_catalog import MAX_WARMUP
 
 
 def make_frame(n=500, seed=5):
@@ -94,33 +98,54 @@ class CatalogTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    DAY = datetime.date(2026, 12, 1)
+
     def test_round_trip_and_masking(self):
         with tempfile.TemporaryDirectory() as folder:
             s = ClaudeSettings(folder)
             self.assertFalse(s.has_key)
-            self.assertIsNone(s.active_specs())
+            self.assertFalse(s.active)
             s.set_key("sk-ant-api03-abcdefghijklmnop1234")
-            s.set_specs([{"kind": "ret_sum", "window": 12, "why": "momentum"}])
             s.set_enabled(True)
+            s.save_search("BTCUSDT", [{"kind": "ret_sum", "window": 12, "why": "momentum"}],
+                          today=self.DAY)
             again = ClaudeSettings(folder)
-            self.assertTrue(again.enabled)
-            self.assertEqual(again.active_specs()[0]["name"], "ai_ret_sum_12")
+            self.assertTrue(again.active)
+            self.assertEqual(again.specs_for("BTCUSDT")[0]["name"], "ai_ret_sum_12")
+            self.assertEqual(again.specs_for("ETHUSDT"), [])
             self.assertNotIn("abcdefghijklmnop", again.masked_key())
             self.assertTrue(again.masked_key().endswith("1234"))
+
+    def test_search_is_repeated_only_after_the_set_number_of_days(self):
+        with tempfile.TemporaryDirectory() as folder:
+            s = ClaudeSettings(folder)
+            self.assertTrue(s.needs_search("BTCUSDT", today=self.DAY))
+            s.save_search("BTCUSDT", [], today=self.DAY)
+            self.assertFalse(s.needs_search("BTCUSDT", today=self.DAY))
+            later = self.DAY + datetime.timedelta(days=config.CLAUDE_RESEARCH_DAYS)
+            self.assertTrue(s.needs_search("BTCUSDT", today=later))
+            self.assertTrue(s.needs_search("ETHUSDT", today=self.DAY))
+
+    def test_forget_features_clears_every_coin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            s = ClaudeSettings(folder)
+            s.save_search("BTCUSDT", [{"kind": "ret_sum", "window": 12}], today=self.DAY)
+            s.forget_features()
+            self.assertEqual(s.specs_for("BTCUSDT"), [])
+            self.assertTrue(ClaudeSettings(folder).needs_search("BTCUSDT", today=self.DAY))
 
     def test_removing_key_switches_off(self):
         with tempfile.TemporaryDirectory() as folder:
             s = ClaudeSettings(folder)
             s.set_key("sk-ant-x" * 4)
-            s.set_specs([{"kind": "ret_sum", "window": 12}])
             s.set_enabled(True)
             s.remove_key()
             self.assertFalse(s.enabled)
-            self.assertIsNone(s.active_specs())
+            self.assertFalse(s.active)
             with open(os.path.join(folder, "claude.json"), encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh)["api_key"], "")
 
-    def test_enable_needs_a_key_and_bad_file_is_ignored(self):
+    def test_enable_needs_a_key_and_bad_or_old_files_are_ignored(self):
         with tempfile.TemporaryDirectory() as folder:
             s = ClaudeSettings(folder)
             s.set_enabled(True)
@@ -128,6 +153,12 @@ class SettingsTests(unittest.TestCase):
             with open(os.path.join(folder, "claude.json"), "w") as fh:
                 fh.write("not json")
             self.assertFalse(ClaudeSettings(folder).has_key)
+            with open(os.path.join(folder, "claude.json"), "w") as fh:     # earlier file format
+                json.dump({"api_key": "sk-ant-old", "enabled": True,
+                           "specs": [{"kind": "ret_sum", "window": 12}]}, fh)
+            old = ClaudeSettings(folder)
+            self.assertTrue(old.active)
+            self.assertEqual(old.specs_for("BTCUSDT"), [])
 
 
 def fake_response(status=200, body=None):
@@ -143,16 +174,31 @@ def reply_text(text):
 
 class ClientTests(unittest.TestCase):
     def test_parses_fenced_json_and_filters_invalid(self):
-        text = ('Here you go:\n```json\n{"features": [{"kind": "ret_sum", "window": 12, '
-                '"why": "momentum"}, {"kind": "evil", "window": 3}]}\n```')
+        text = ('Here you go:\n```json\n{"add": [{"kind": "ret_sum", "window": 12, '
+                '"why": "momentum"}, {"kind": "evil", "window": 3}], "stop": false, '
+                '"reason": "try returns"}\n```')
         with mock.patch.object(requests, "post", return_value=reply_text(text)) as post:
-            specs = claude_client.suggest_features("sk-ant-test", {"asset": "BTCUSDT"})
-        self.assertEqual([s["name"] for s in specs], ["ai_ret_sum_12"])
+            reply = claude_client.propose_features("sk-ant-test", {"asset": "BTCUSDT"})
+        self.assertEqual([s["name"] for s in reply["add"]], ["ai_ret_sum_12"])
+        self.assertFalse(reply["stop"])
+        self.assertEqual(reply["reason"], "try returns")
         args, kwargs = post.call_args
         self.assertEqual(args[0], "https://api.anthropic.com/v1/messages")
         self.assertEqual(kwargs["headers"]["x-api-key"], "sk-ant-test")
         self.assertIn("anthropic-version", kwargs["headers"])
         self.assertNotIn("sk-ant-test", json.dumps(kwargs["json"]))
+
+    def test_stop_with_nothing_to_add_is_a_valid_reply(self):
+        with mock.patch.object(requests, "post",
+                               return_value=reply_text('{"add": [], "stop": true, "reason": "enough"}')):
+            reply = claude_client.propose_features("k", {})
+        self.assertEqual(reply["add"], [])
+        self.assertTrue(reply["stop"])
+
+    def test_nothing_usable_counts_as_stop(self):
+        text = '{"add": [{"kind": "evil", "window": 3}], "stop": false}'
+        with mock.patch.object(requests, "post", return_value=reply_text(text)):
+            self.assertTrue(claude_client.propose_features("k", {})["stop"])
 
     def test_readable_errors(self):
         cases = [(401, "rejected the API key"), (429, "Too many requests"),
@@ -160,59 +206,172 @@ class ClientTests(unittest.TestCase):
         for status, expected in cases:
             with mock.patch.object(requests, "post", return_value=fake_response(status, {})):
                 with self.assertRaises(claude_client.ClaudeError) as ctx:
-                    claude_client.suggest_features("k", {})
+                    claude_client.propose_features("k", {})
             self.assertIn(expected, str(ctx.exception))
 
-    def test_network_failure_and_unusable_reply(self):
+    def test_network_failure_and_unreadable_reply(self):
         with mock.patch.object(requests, "post", side_effect=requests.ConnectionError("x")):
             with self.assertRaises(claude_client.ClaudeError):
-                claude_client.suggest_features("k", {})
-        for bad in ("no json here", '{"features": []}', '{"features": "oops"}'):
+                claude_client.propose_features("k", {})
+        for bad in ("no json here", '{"add": "oops"'):
             with mock.patch.object(requests, "post", return_value=reply_text(bad)):
                 with self.assertRaises(claude_client.ClaudeError):
-                    claude_client.suggest_features("k", {})
+                    claude_client.propose_features("k", {})
 
-    def test_context_has_no_prices(self):
-        ctx = claude_client.build_context("BTCUSDT")
-        self.assertEqual(ctx["current_features"], FEATURE_COLUMNS)
-        self.assertNotIn("close", json.dumps(ctx).replace("close_loc", ""))
+    def test_advisor_object_calls_the_client(self):
+        with mock.patch.object(requests, "post",
+                               return_value=reply_text('{"add": [], "stop": true}')) as post:
+            reply = claude_client.ClaudeAdvisor("sk-ant-test")({"asset": "BTCUSDT"})
+        self.assertTrue(reply["stop"])
+        self.assertEqual(post.call_args[1]["headers"]["x-api-key"], "sk-ant-test")
+
+    def test_context_holds_names_and_scores_only(self):
+        rounds = [{"round": 0, "features": [], "added": [], "best_skill": 0.01,
+                   "skill_by_model": {"random_forest": 0.01}, "outcome": "baseline"}]
+        ctx = claude_client.build_context("BTCUSDT", rounds, 2, [{"name": "ai_ret_sum_12"}])
+        self.assertEqual(ctx["built_in_features"], FEATURE_COLUMNS)
+        self.assertEqual(ctx["current_extra_features"], ["ai_ret_sum_12"])
+        self.assertEqual(ctx["rounds_left"], 2)
+        self.assertEqual(set(ctx), {"asset", "bar_size", "built_in_features",
+                                    "current_extra_features", "max_extra_features",
+                                    "rounds_so_far", "rounds_left"})
 
 
-class ForecasterWithExtrasTests(unittest.TestCase):
-    def _history(self):
-        df = make_frame(600)
+class ScriptedAdvisor:
+    """Stands in for Claude: returns the next scripted reply, or the last one again."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.contexts = []
+
+    def __call__(self, context):
+        self.contexts.append(context)
+        return self.replies[min(len(self.contexts), len(self.replies)) - 1]
+
+
+def add(*pairs, stop=False):
+    return {"add": [{"kind": k, "window": w, "why": "x"} for k, w in pairs], "stop": stop,
+            "reason": "scripted"}
+
+
+class ForecasterWithAdvisorTests(unittest.TestCase):
+    def _history(self, n=800):
+        df = make_frame(n)
         df.attrs["data_source"] = "test"
         return df
 
-    def test_report_and_rollout_with_extras(self):
-        fc = Forecaster(direction=False, model_names=["random_forest"])
-        out = fc.forecast(self._history(), "TESTUSDT",
-                          extra_specs=[{"kind": "ret_sum", "window": 12},
-                                       {"kind": "range_pos", "window": 24}])
+    def _forecaster(self, **kwargs):
+        return Forecaster(direction=False, model_names=["random_forest"], **kwargs)
+
+    def test_all_feature_sets_share_the_same_rows(self):
+        fc = self._forecaster()
+        df = self._history()
+        specs = catalog.normalize_specs(ALL_KINDS, limit=len(ALL_KINDS))
+        X0, y0 = fc._training_matrix(df, None, MAX_WARMUP)
+        X1, y1 = fc._training_matrix(df, specs, MAX_WARMUP)
+        self.assertEqual(len(X0), len(X1))
+        np.testing.assert_array_equal(y0, y1)
+        self.assertTrue(np.isfinite(X1).all())
+
+    def test_accepted_features_are_used_and_claude_sees_earlier_rounds(self):
+        advisor = ScriptedAdvisor(add(("ret_sum", 12), ("range_pos", 24)),
+                                  add(("ret_vol", 24)), add(stop=True))
+        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", -10.0):      # accept everything
+            out = self._forecaster().forecast(self._history(), "TESTUSDT", advisor=advisor)
         report = out.attrs["ai_features"]
-        self.assertEqual(len(report["specs"]), 2)
-        self.assertIn(report["kept"], (True, False))
+        self.assertTrue(report["kept"])
+        self.assertTrue(report["searched"])
+        self.assertEqual([s["name"] for s in report["specs"]],
+                         ["ai_ret_sum_12", "ai_range_pos_24", "ai_ret_vol_24"])
+        self.assertEqual(len(advisor.contexts), 3)
+        self.assertEqual(advisor.contexts[0]["rounds_so_far"][0]["outcome"], "baseline")
+        self.assertEqual(len(advisor.contexts[1]["rounds_so_far"]), 2)
+        self.assertEqual(advisor.contexts[1]["current_extra_features"],
+                         ["ai_ret_sum_12", "ai_range_pos_24"])
         self.assertEqual(len(out), 42)
         self.assertTrue(np.isfinite(out["predicted_close"]).all())
 
-    def test_no_extras_means_no_report(self):
-        fc = Forecaster(direction=False, model_names=["random_forest"])
-        out = fc.forecast(self._history(), "TESTUSDT")
+    def test_rejected_features_are_rolled_back_and_not_proposed_again(self):
+        advisor = ScriptedAdvisor(add(("ret_sum", 12)))        # asks for the same feature every time
+        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", 10.0):       # reject everything
+            out = self._forecaster().forecast(self._history(), "TESTUSDT", advisor=advisor)
+        report = out.attrs["ai_features"]
+        self.assertFalse(report["kept"])
+        self.assertEqual(report["specs"], [])
+        self.assertEqual([r["outcome"] for r in report["rounds"]], ["baseline", "rejected"])
+        self.assertEqual(len(advisor.contexts), 2)            # the repeat found nothing new, so it ended
+
+    def test_claude_can_stop_straight_away(self):
+        advisor = ScriptedAdvisor(add(stop=True))
+        out = self._forecaster().forecast(self._history(), "TESTUSDT", advisor=advisor)
+        report = out.attrs["ai_features"]
+        self.assertEqual(len(advisor.contexts), 1)
+        self.assertEqual(report["specs"], [])
+        self.assertTrue(report["searched"])
+        self.assertEqual(report["stop_reason"], "scripted")
+
+    def test_rounds_are_capped(self):
+        counter = iter(range(2, 60))
+        def endless(_context):
+            return add(("ret_sum", next(counter)))
+        calls = []
+        def advisor(context):
+            calls.append(context)
+            return endless(context)
+        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", 10.0):
+            self._forecaster(max_rounds=2).forecast(self._history(), "TESTUSDT", advisor=advisor)
+        self.assertEqual(len(calls), 2)
+
+    def test_feature_limit_is_respected(self):
+        windows = [("ret_sum", w) for w in range(2, 12)]
+        advisor = ScriptedAdvisor(add(*windows))
+        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", -10.0):
+            out = self._forecaster().forecast(self._history(), "TESTUSDT", advisor=advisor)
+        self.assertEqual(len(out.attrs["ai_features"]["specs"]), catalog.MAX_EXTRA)
+
+    def test_a_failing_advisor_does_not_block_the_forecast(self):
+        def broken(_context):
+            raise RuntimeError("no internet")
+        out = self._forecaster().forecast(self._history(), "TESTUSDT", advisor=broken)
+        report = out.attrs["ai_features"]
+        self.assertEqual(report["error"], "no internet")
+        self.assertFalse(report["searched"])                   # so it is tried again next time
+        self.assertEqual(len(out), 42)
+
+    def test_saved_features_are_checked_without_calling_claude(self):
+        out = self._forecaster().forecast(self._history(), "TESTUSDT",
+                                          extra_specs=[{"kind": "ret_sum", "window": 12}])
+        report = out.attrs["ai_features"]
+        self.assertEqual(len(report["specs"]), 1)
+        self.assertFalse(report["searched"])
+        self.assertIn(report["kept"], (True, False))
+        self.assertEqual(report["rounds"], [])
+
+    def test_saved_features_are_the_starting_point_for_a_new_search(self):
+        advisor = ScriptedAdvisor(add(stop=True))
+        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", -10.0):
+            out = self._forecaster().forecast(self._history(), "TESTUSDT", advisor=advisor,
+                                              extra_specs=[{"kind": "ret_sum", "window": 12}])
+        self.assertEqual([r["outcome"] for r in out.attrs["ai_features"]["rounds"]],
+                         ["baseline", "accepted (saved)"])
+        self.assertEqual(advisor.contexts[0]["current_extra_features"], ["ai_ret_sum_12"])
+
+    def test_no_advisor_and_no_features_means_no_report(self):
+        out = self._forecaster().forecast(self._history(), "TESTUSDT")
         self.assertIsNone(out.attrs["ai_features"])
 
-    def test_extras_dropped_when_they_do_not_help(self):
-        fc = Forecaster(direction=False, model_names=["random_forest"])
-        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", 10.0):
-            out = fc.forecast(self._history(), "TESTUSDT",
-                              extra_specs=[{"kind": "ret_sum", "window": 12}])
-        self.assertFalse(out.attrs["ai_features"]["kept"])
+    def test_short_history_skips_the_search(self):
+        advisor = ScriptedAdvisor(add(("ret_sum", 12)))
+        out = self._forecaster().forecast(self._history(250), "TESTUSDT", advisor=advisor)
+        self.assertEqual(advisor.contexts, [])
+        self.assertIn("Not enough history", out.attrs["ai_features"]["note"])
+        self.assertEqual(len(out), 42)
 
-    def test_direction_runs_with_kept_extras(self):
+    def test_direction_runs_with_kept_features(self):
+        advisor = ScriptedAdvisor(add(("ret_sum", 12)), add(stop=True))
         fc = Forecaster(direction=True, model_names=["random_forest"])
-        df = make_frame(1400)
-        df.attrs["data_source"] = "test"
-        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", -10.0):   # force keep
-            out = fc.forecast(df, "TESTUSDT", extra_specs=[{"kind": "ret_sum", "window": 12}])
+        with mock.patch("app.forecasting.forecaster.AI_MIN_GAIN", -10.0):      # force keep
+            out = fc.forecast(self._history(1400), "TESTUSDT", advisor=advisor)
         self.assertTrue(out.attrs["ai_features"]["kept"])
         self.assertIsNotNone(out.attrs["direction"])
 

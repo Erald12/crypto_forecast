@@ -14,7 +14,7 @@ so the same code works on the short working window of the 7-day rollout.
 import numpy as np
 import pandas as pd
 
-MAX_EXTRA = 6               # most extra features accepted per run
+MAX_EXTRA = 6               # most extra features in one feature set
 
 
 def _returns(df):
@@ -114,6 +114,11 @@ def spec_name(kind, window):
 def warmup(kind, window):
     """Bars at the start of the history that cannot have a value yet."""
     return 4 * window + 2 if kind == "vol_ratio" else window + 2
+
+
+# Rows skipped at the start of the history, so every feature set trains on the same rows.
+# Equal to the longest warm-up any catalog entry can have.
+MAX_WARMUP = max(warmup(kind, hi) for kind, (_, _, hi, _) in CATALOG.items())
 
 
 def normalize_specs(raw, limit=MAX_EXTRA):

@@ -13,9 +13,10 @@ Module contracts this file relies on:
       set_cache_dir(path), InputError
   app/forecasting/forecaster.py
       class Forecaster(horizon_steps)
-          .forecast(history_df, symbol, extra_specs=None) -> pandas.DataFrame
+          .forecast(history_df, symbol, extra_specs=None, advisor=None) -> pandas.DataFrame
   app/ai/settings.py, app/ai/claude_client.py
-      Optional Claude feature assistant, key field and ON/OFF switch live in the dashboard's customize panel
+      Optional Claude feature advisor: while the models train, Claude decides which extra
+      features to add. Key field and ON/OFF switch live in the dashboard's customize panel
   app/ui/screens/dashboard_screen.py
       class DashboardScreen(Screen): __init__(assets, on_refresh, on_asset_selected,
                                               on_expand, default_request, **kwargs)
@@ -51,7 +52,7 @@ from kivy.uix.scrollview import ScrollView
 _IMPORT_ERROR = None
 try:
     from app import config
-    from app.ai.claude_client import ClaudeError, build_context, suggest_features
+    from app.ai.claude_client import ClaudeAdvisor
     from app.ai.settings import ClaudeSettings
     from app.data.fetcher import (
         InputError,
@@ -214,7 +215,7 @@ class CryptoForecastApp(App):
         self._forecasts = {}
         self._request = None          # validated: {"symbols": [...], "start": str|None, "end": str|None}
         self._busy = False
-        self.claude = None            # ClaudeSettings: API key, on/off, recommended features
+        self.claude = None            # ClaudeSettings: API key, on/off, features Claude chose per coin
         self._retry_action = self._bootstrap
 
     # -- lifecycle ----------------------------------------------------------
@@ -427,14 +428,28 @@ class CryptoForecastApp(App):
     def _refresh_worker(self, request):
         """Runs off the UI thread. Downloads data and runs the models per ticker."""
         forecasts, failures = {}, {}
-        specs, claude_error = self._claude_specs_for(request)
+        claude_error = None
         try:
             for symbol in request["symbols"]:
                 try:
                     history = load_history(symbol, start=request["start"],
                                            end=request["end"])
-                    forecasts[symbol] = self.forecaster.forecast(
-                        history, symbol, extra_specs=specs)
+                    saved, advisor = None, None
+                    if self.claude.active:
+                        # Claude decides the extra features while the models train. It is
+                        # asked again only when its last search for this coin is old, and not
+                        # at all for the rest of this refresh after it has failed once.
+                        saved = self.claude.specs_for(symbol)
+                        if claude_error is None and self.claude.needs_search(symbol):
+                            advisor = ClaudeAdvisor(self.claude.api_key)
+                    forecast = self.forecaster.forecast(
+                        history, symbol, extra_specs=saved, advisor=advisor)
+                    forecasts[symbol] = forecast
+                    report = forecast.attrs.get("ai_features") or {}
+                    if report.get("error") and claude_error is None:
+                        claude_error = report["error"]
+                    if report.get("searched"):
+                        self.claude.save_search(symbol, report.get("specs") or [])
                 except Exception:
                     tb = traceback.format_exc()
                     log_error(f"refresh:{symbol}", tb)
@@ -471,13 +486,13 @@ class CryptoForecastApp(App):
     def _apply_claude_request(self, typed):
         """
         Save what was typed in the Claude row. A new key, or switching Claude back on,
-        clears the saved recommendations so Claude is asked again on this refresh.
+        clears the features Claude chose earlier so it searches again on this refresh.
         """
         if typed is not None:
             key = (typed.get("api_key") or "").strip()
             if key:
                 self.claude.set_key(key)
-                self.claude.set_specs([])
+                self.claude.forget_features()
                 self.claude.set_enabled(True)
                 self.dashboard.clear_api_key()
             else:
@@ -485,7 +500,7 @@ class CryptoForecastApp(App):
                 if wanted != self.claude.enabled:
                     self.claude.set_enabled(wanted)
                     if self.claude.enabled:
-                        self.claude.set_specs([])
+                        self.claude.forget_features()
         self._sync_claude_ui()
 
     def _sync_claude_ui(self):
@@ -495,39 +510,22 @@ class CryptoForecastApp(App):
         except Exception:
             log_error("claude-ui", traceback.format_exc())
 
-    def _claude_specs_for(self, request):
-        """
-        Runs on the worker thread. Returns (specs_or_None, error_text_or_None).
-        Asks Claude only when it is on, has a key and has no saved recommendations yet.
-        """
-        if not (self.claude.enabled and self.claude.has_key):
-            return None, None
-        if self.claude.specs:
-            return self.claude.active_specs(), None
-        symbol = request["symbols"][0]
-        try:
-            context = build_context(symbol, self._forecasts.get(symbol), [])
-            self.claude.set_specs(suggest_features(self.claude.api_key, context))
-            return self.claude.active_specs(), None
-        except ClaudeError as exc:
-            return None, str(exc)
-        except Exception:
-            log_error("claude-suggest", traceback.format_exc())
-            return None, "Claude request failed. Details saved to error.log."
-
     def _claude_note(self, claude_error):
         """Short text for the status line after a refresh."""
         if claude_error:
             return f"Claude: {claude_error}"
         if not self.claude.enabled:
             return ""
-        used = [display_name(sym) for sym, fc in self._forecasts.items()
-                if (fc.attrs.get("ai_features") or {}).get("kept")]
-        tried = [sym for sym, fc in self._forecasts.items() if fc.attrs.get("ai_features")]
+        reports = {sym: fc.attrs.get("ai_features") for sym, fc in self._forecasts.items()}
+        used = [f"{display_name(sym)} ({len(rep['specs'])})"
+                for sym, rep in reports.items() if rep and rep.get("kept")]
         if used:
-            return "Claude features used for " + ", ".join(used)
-        if tried:
-            return "Claude features did not improve the model"
+            return "Claude added features for " + ", ".join(used)
+        notes = [rep["note"] for rep in reports.values() if rep and rep.get("note")]
+        if notes:
+            return "Claude: " + notes[0]
+        if any(reports.values()):
+            return "Claude's features did not improve the model"
         return ""
 
     # -- error reporting ----------------------------------------------------

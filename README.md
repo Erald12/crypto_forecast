@@ -43,8 +43,9 @@ Crypto Prediction by Erald. Powered by Random Forest, Extra Trees and Gradient B
   (about 2 in 3 times) for each horizon.
 - **Interactive chart:** the price history and the projection on one chart.
   Drag to pan, pinch to zoom, or use the + / − and Reset buttons.
-- **Claude feature assistant (optional):** paste an Anthropic API key in the customize
-  panel (tap **+** or "tap to change") and Claude recommends extra model features. See the
+- **Claude feature advisor (optional):** paste an Anthropic API key in the customize
+  panel (tap **+** or "tap to change") and switch Claude on. While the models train,
+  Claude looks at how they score and decides which extra features to add. See the
   section below.
 - **Offline-friendly:** downloaded months are kept on the device for good. If the
   network is unavailable, the app shows the last good data with a warning.
@@ -72,14 +73,12 @@ For each coin, on every refresh:
    flow is available up to the latest bar.
 2. **Clean.** Duplicates and bad values are removed, and only short gaps are
    filled.
-3. **Engineer features.** No moving averages, RSI, momentum or ATR. The
-   features describe what the market is doing in each bar: recent returns,
-   taker buy share and net flow, trade count and trade size, the close against
-   the bar's VWAP, candle shape (close location and wick lengths),
-   Garman-Klass volatility, the volume shock, and cyclical hour and
-   day-of-week. Each feature uses only data available at its bar, so there is
-   no look-ahead. Predicted bars in the 7-day rollout carry neutral order flow,
-   so those features inform the first steps and fade to neutral after.
+3. **Engineer features.** The built-in set is only two things, for the current bar and
+   the 5 bars before it: an **up/down flag** (1 if close minus open is above 0,
+   otherwise 0) and the **close price**. That is 12 columns. Each feature uses only
+   data available at its bar, so there is no look-ahead. Everything else is added
+   by Claude during training (see below). Predicted bars in the 7-day rollout open
+   at the previous close, so their up/down flag is the sign of the predicted move.
 4. **Compare models.** Each model is trained on the first 85% of the history and
    tested on the last 15%. Skill is measured against a zero-change baseline.
 5. **Forecast.** The chosen model is retrained on all the data and rolled forward
@@ -113,33 +112,46 @@ Android.
 
 ---
 
-## Claude feature assistant (optional)
+## Claude feature advisor (optional)
 
 The app works fully without it. Open the customize panel (tap **+** or the "tap to change"
 line). Below the tickers and dates there is a **Claude API key** field and a
-**Claude: ON/OFF** switch:
+**Claude: ON/OFF** switch. Paste an Anthropic API key (typing one switches Claude on) and tap
+**Apply & Forecast**. The key is kept unencrypted in the app's private storage, so use a key
+with a spend limit. It is only sent to `api.anthropic.com`.
 
-1. Paste an Anthropic API key. Typing a key switches Claude on. (The key is kept
-   unencrypted in the app's private storage; use a key with a spend limit. It is only sent
-   to `api.anthropic.com`.)
-2. Tap **Apply & Forecast** (or Refresh). Claude gets the ticker, the names of the current
-   features and the model scores (no prices) and recommends up to 6 extra input features.
-   They are saved, so later refreshes do not call Claude again.
-3. The models are trained on the built-in features and again with Claude's, on the same
-   rows. Claude's features are kept only if they raise holdout skill by 0.005 or more;
-   otherwise the built-in set is used. The status line under the title says which happened.
+With Claude on, each coin is trained like this (`app/forecasting/forecaster.py`):
 
-To get fresh recommendations, turn the switch OFF, then ON, and tap Apply & Forecast, or
-paste a key again. Leave the key field blank to keep the saved key.
+1. **Round 0.** All three models are trained on the built-in features (up/down flag and
+   close price) and scored on a validation block, the 15% of the history just before the
+   final holdout.
+2. **Claude decides.** Claude is shown every model's score and every feature set tried so
+   far, with whether it was accepted or rolled back. It replies with extra features to add,
+   or "stop".
+3. **Train again.** The models are trained on the bigger set. The set is accepted only if the
+   best model's skill rises by 0.005 or more; otherwise it is rolled back and Claude is told.
+   Steps 2 and 3 repeat for at most `CLAUDE_MAX_ROUNDS` rounds (3), or until Claude stops.
+4. **Final check.** The last 15% of the history was not used to choose anything. Claude's
+   features are kept only if they also beat the built-in set there. The status line under
+   the title says what happened.
 
 Claude does not write code for the app. It picks from a fixed catalog in
-`app/forecasting/feature_catalog.py` (kind plus window length, for example
-`ret_sum` over 12 bars), and anything outside the catalog is dropped. Every feature
-uses only data up to the close of each bar, so there is no look-ahead. The model name
-is `CLAUDE_MODEL` in `app/config.py`.
+`app/forecasting/feature_catalog.py` (kind plus window length, for example `ret_sum` over 12
+bars, up to 6 extra features in all), and anything outside the catalog is dropped. Every
+feature uses only data up to the close of each bar, so there is no look-ahead. Only the
+ticker, feature names and model scores are sent to Anthropic, never prices.
 
-Choosing the better of two feature sets on the same holdout is a small form of
-selection on that holdout, so treat a gain of a few thousandths as noise.
+The features Claude chose are saved for each coin and reused (checked, with no API call) on
+later refreshes. Claude searches again for a coin after `CLAUDE_RESEARCH_DAYS` (7) days, or
+when you turn the switch OFF and ON, or paste a key again. Leave the key field blank to keep
+the saved key. The model name is `CLAUDE_MODEL` in `app/config.py`.
+
+Costs to expect: every round trains every model once more on the phone, and each round is one
+API call. With 3 rounds a coin trains about 15 models instead of 3, so the first refresh is
+slower. Lower `CLAUDE_MAX_ROUNDS` to speed it up.
+
+Choosing among feature sets on data is a form of selection, which is why the final check uses
+data that no choice was based on. Treat a gain of a few thousandths as noise.
 
 ---
 
@@ -157,16 +169,21 @@ crypto_forecast/
 │   └── build_binance_4h.py       Optional: build one CSV of 4h history (monthly zips + TradingView)
 ├── tests/
 │   ├── test_fetcher.py           Data loader tests with fake Binance responses
-│   ├── test_features.py          Feature tests (no look-ahead, neutral flow) and forecast runs
+│   ├── test_features.py          Feature tests (up/down flag, close, no look-ahead) and forecast runs
+│   ├── test_claude_features.py   Catalog, settings, Claude client (mocked) and the training loop
 │   └── test_direction.py         Classifier, calibration, embargo and up/down odds tests
 ├── app/
 │   ├── config.py                 Default tickers, ticker limit, forecast steps, colours
 │   ├── data/
 │   │   ├── fetcher.py            Binance monthly zips + recent candles (API or TradingView), cache
 │   │   └── cleaner.py            OHLCV cleaning and gap handling
+│   ├── ai/
+│   │   ├── claude_client.py      Claude as feature advisor (one call per training round)
+│   │   └── settings.py           API key, ON/OFF switch, features chosen per coin
 │   ├── forecasting/
-│   │   ├── features.py           Order-flow and candle features
-│   │   ├── forecaster.py         Model comparison, selection, and 7-day rollout
+│   │   ├── features.py           Built-in features: up/down flag and close price
+│   │   ├── feature_catalog.py    The extra features Claude can choose from
+│   │   ├── forecaster.py         Training rounds with Claude, model selection, 7-day rollout
 │   │   ├── direction.py          Up/down odds: labels, walk-forward checks, calibration
 │   │   ├── classifiers.py        NumPy classifiers, calibrators and scoring metrics
 │   │   ├── gradient_boosting.py  Gradient boosting (NumPy)
@@ -270,6 +287,9 @@ Edit `app/config.py`:
 | `INTERVAL` | `4h` | Bar size for modelling |
 | `FORECAST_STEPS` | `42` | Steps ahead (42 × 4h = 7 days) |
 | `BG_COLOR` | dark navy | Window background |
+| `CLAUDE_MODEL` | `claude-sonnet-5-5` | Model that advises on features |
+| `CLAUDE_MAX_ROUNDS` | `3` | Most train-and-ask rounds per coin |
+| `CLAUDE_RESEARCH_DAYS` | `7` | Days before Claude searches a coin again |
 
 Other tunable values:
 
@@ -306,7 +326,7 @@ more history than the price forecast. Choose an earlier **From** date (a year or
 more works well).
 
 **The first load is slow.** The first load of a ticker downloads one file per
-month and trains three price models and, for the odds, three classifiers per horizon on
+month and trains three price models (more with Claude on, one set per round) and, for the odds, three classifiers per horizon on
 the phone. Later loads reuse the downloaded
 months. A longer date range means more bars, so training takes longer.
 
@@ -322,6 +342,9 @@ invalidate the build cache, so the next build will be a full one.
   errors accumulate, and the band widens further into the future.
 - Trees can't predict returns larger than those seen in training. This limits
   forecasts during sharp rallies or crashes.
+- The built-in close-price features are raw prices, and trees cannot extrapolate. When the
+  price leaves the range seen in training, those columns stop being informative. The
+  scale-free features Claude can add (returns, volatility, range position) make up for this.
 - Prices are shown with a `$` sign even for pairs not quoted in a dollar
   currency, such as `ETHBTC`.
 - Binance publishes each monthly file a few days after the month ends. Until
