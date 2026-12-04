@@ -1,5 +1,5 @@
 """
-OHLCV cleaning for yfinance output.
+OHLCV cleaning for downloaded candle data.
 
 Guarantees on the returned frame:
   * columns: open, high, low, close, volume (lower-case, float)
