@@ -4,11 +4,11 @@ Application configuration.
 Imported by main.py and the dashboard.
 """
 
-APP_NAME = "Crypto Forecast"
+APP_NAME = "Crypto Forecaster v1"
 
 # Binance spot tickers loaded when the app starts. The Tickers field on the
 # dashboard replaces these with whatever the user types.
-ASSETS = ["BTCUSDT", "ETHUSDT", "BNBUSDT"]
+ASSETS = ["BTCUSDT"]
 
 # Most tickers one refresh will accept. Every ticker trains three models on the phone.
 MAX_TICKERS = 5
