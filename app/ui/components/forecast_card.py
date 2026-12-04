@@ -35,6 +35,7 @@ from app.ui.layout import (
     fmt_pct,
     fmt_price,
     fmt_ts,
+    pair_label,
     make_label,
     tint,
 )
@@ -163,7 +164,7 @@ class ForecastCard(BoxLayout):
         names = BoxLayout(orientation="vertical", size_hint_x=1)
         names.add_widget(make_label(coin_title(symbol), font_size=sp(16), bold=True,
                                     height_dp=22))
-        names.add_widget(make_label(f"{display_name(symbol)} / USD · 4h bars",
+        names.add_widget(make_label(f"{pair_label(symbol)} · 4h bars",
                                     font_size=sp(11), color=MUTED, height_dp=16))
         self.change_tag = Tag("--", fill=CARD_HI, text_color=MUTED, height_dp=28,
                               font_size=sp(13), radius_dp=14)
