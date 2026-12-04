@@ -19,3 +19,8 @@ FORECAST_STEPS = 42
 
 # Dark background colour (RGBA, 0-1).
 BG_COLOR = (0.05, 0.06, 0.08, 1)
+
+# Claude feature assistant (optional). The model is called only after the user enters an
+# API key and taps "Ask Claude". Change CLAUDE_MODEL if you want a different model.
+CLAUDE_MODEL = "claude-sonnet-5-5"
+CLAUDE_TIMEOUT_SECONDS = 60

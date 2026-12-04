@@ -47,7 +47,7 @@ from app.forecasting.classifiers import (
     log_loss,
     reliability_table,
 )
-from app.forecasting.features import FEATURE_COLUMNS, build_features
+from app.forecasting.features import build_features
 
 logger = logging.getLogger(__name__)
 
@@ -82,10 +82,14 @@ class DirectionForecaster:
 
     # -- public ---------------------------------------------------------------
 
-    def analyze(self, df):
-        """Probabilities, validation metrics and typical-move ranges for a cleaned 4h frame."""
-        features = build_features(df)
-        latest = features.iloc[-1][FEATURE_COLUMNS].to_numpy(dtype=float)
+    def analyze(self, df, extra_specs=None):
+        """
+        Probabilities, validation metrics and typical-move ranges for a cleaned 4h frame.
+
+        extra_specs adds the Claude-recommended feature columns (see feature_catalog).
+        """
+        features = build_features(df, extra_specs)
+        latest = features.iloc[-1].to_numpy(dtype=float)
         if not np.isfinite(latest).all():
             raise ValueError("insufficient history to build features for the latest bar")
 
@@ -109,12 +113,13 @@ class DirectionForecaster:
         """Rows with features, the forward return over h bars and its dead-zone scale."""
         close = df["close"].astype(float)
         r1 = np.log(close).diff()
-        data = features[FEATURE_COLUMNS].copy()
+        cols = list(features.columns)
+        data = features[cols].copy()
         data["fwd"] = np.log(close.shift(-h) / close)
         data["scale"] = r1.rolling(VOL_WINDOW).std() * np.sqrt(h)
         data = data.replace([np.inf, -np.inf], np.nan).dropna()
 
-        X = data[FEATURE_COLUMNS].to_numpy(dtype=float)
+        X = data[cols].to_numpy(dtype=float)
         fwd = data["fwd"].to_numpy(dtype=float)
         y = (fwd > 0).astype(float)
         train_ok = np.abs(fwd) > self.deadzone_k * data["scale"].to_numpy(dtype=float)

@@ -13,7 +13,9 @@ Module contracts this file relies on:
       set_cache_dir(path), InputError
   app/forecasting/forecaster.py
       class Forecaster(horizon_steps)
-          .forecast(history_df, symbol) -> pandas.DataFrame
+          .forecast(history_df, symbol, extra_specs=None) -> pandas.DataFrame
+  app/ai/settings.py, app/ai/claude_client.py
+      Optional Claude feature assistant, opened from the Claude logo on the dashboard
   app/ui/screens/dashboard_screen.py
       class DashboardScreen(Screen): __init__(assets, on_refresh, on_asset_selected,
                                               on_expand, default_request, **kwargs)
@@ -49,6 +51,8 @@ from kivy.uix.scrollview import ScrollView
 _IMPORT_ERROR = None
 try:
     from app import config
+    from app.ai.claude_client import ClaudeError, build_context, suggest_features
+    from app.ai.settings import ClaudeSettings
     from app.data.fetcher import (
         InputError,
         default_start,
@@ -61,6 +65,8 @@ try:
     from app.ui.screens.asset_detail_screen import AssetDetailScreen
     from app.ui.screens.dashboard_screen import DashboardScreen
     from app.ui.screens.chart_screen import ChartScreen
+    from app.ui.claude_dialog import ClaudeDialog
+    from app.ui.layout import display_name
 except Exception:
     _IMPORT_ERROR = traceback.format_exc()
 
@@ -209,6 +215,8 @@ class CryptoForecastApp(App):
         self._forecasts = {}
         self._request = None          # validated: {"symbols": [...], "start": str|None, "end": str|None}
         self._busy = False
+        self.claude = None            # ClaudeSettings: API key, on/off, recommended features
+        self._claude_busy = False
         self._retry_action = self._bootstrap
 
     # -- lifecycle ----------------------------------------------------------
@@ -222,6 +230,7 @@ class CryptoForecastApp(App):
         try:
             set_log_dir(self.user_data_dir)
             set_cache_dir(os.path.join(self.user_data_dir, "market_cache"))
+            self.claude = ClaudeSettings(self.user_data_dir)
             Window.clearcolor = config.BG_COLOR
             Window.softinput_mode = "below_target"
             Window.bind(on_keyboard=self._on_keyboard)
@@ -258,6 +267,7 @@ class CryptoForecastApp(App):
                 on_refresh=self.refresh_forecasts,
                 on_asset_selected=self.open_asset,
                 on_expand=self.open_chart,
+                on_claude=self.open_claude,
                 default_request={
                     "tickers": " ".join(symbols),
                     "start": default_start().strftime("%Y-%m"),
@@ -265,6 +275,7 @@ class CryptoForecastApp(App):
                 },
             )
             self.screen_manager.add_widget(dashboard)
+            self._sync_claude_indicator()
             detail = AssetDetailScreen(name="detail", on_back=self.go_dashboard,
                                        on_expand=self.open_chart)
             self.screen_manager.add_widget(detail)
@@ -423,7 +434,8 @@ class CryptoForecastApp(App):
                 try:
                     history = load_history(symbol, start=request["start"],
                                            end=request["end"])
-                    forecasts[symbol] = self.forecaster.forecast(history, symbol)
+                    forecasts[symbol] = self.forecaster.forecast(
+                        history, symbol, extra_specs=self.claude.active_specs())
                 except Exception:
                     tb = traceback.format_exc()
                     log_error(f"refresh:{symbol}", tb)
@@ -453,6 +465,105 @@ class CryptoForecastApp(App):
             except Exception:
                 log_error("set_busy(false)", traceback.format_exc())
             self._report_error("render", "Dashboard update failed")
+
+    # -- Claude feature assistant ----------------------------------------------
+
+    def open_claude(self, *_):
+        try:
+            ClaudeDialog(self).open()
+        except Exception:
+            self._report_error("claude-dialog", "Could not open the Claude window")
+
+    def claude_state(self):
+        """What the Claude window shows."""
+        return {
+            "has_key": self.claude.has_key,
+            "masked": self.claude.masked_key(),
+            "enabled": self.claude.enabled,
+            "specs": list(self.claude.specs),
+            "busy": self._busy,
+            "outcome": self._claude_outcome_text(),
+        }
+
+    def claude_save_key(self, key):
+        self.claude.set_key(key)
+        self._sync_claude_indicator()
+
+    def claude_remove_key(self):
+        self.claude.remove_key()
+        self._sync_claude_indicator()
+
+    def claude_set_enabled(self, enabled):
+        self.claude.set_enabled(enabled)
+        self._sync_claude_indicator()
+
+    def claude_apply(self):
+        """Re-run the forecast with the Claude features. False if a refresh is running."""
+        if self._busy:
+            return False
+        self.refresh_forecasts()
+        return True
+
+    def claude_request_suggestions(self, on_done):
+        """
+        Ask Claude for features on a worker thread. on_done(error_or_None) is called on
+        the UI thread. Recommended features are saved and switched on when they arrive.
+        """
+        if self._claude_busy:
+            return
+        if not self.claude.has_key:
+            on_done("Save an API key first.")
+            return
+        self._claude_busy = True
+        symbol = self.dashboard.focus_symbol
+        context = build_context(symbol, self._forecasts.get(symbol), self.claude.specs)
+        key = self.claude.api_key
+
+        def finish(specs, error):
+            self._claude_busy = False
+            try:
+                if specs:
+                    self.claude.set_specs(specs)
+                    self.claude.set_enabled(True)
+                    self._sync_claude_indicator()
+                on_done(error)
+            except Exception:
+                self._report_error("claude-suggest-finish", "Claude update failed")
+
+        def work():
+            specs, error = None, None
+            try:
+                specs = suggest_features(key, context)
+            except ClaudeError as exc:
+                error = str(exc)
+            except Exception:
+                log_error("claude-suggest", traceback.format_exc())
+                error = "Unexpected error. Details were saved to error.log."
+            Clock.schedule_once(lambda _dt: finish(specs, error), 0)
+
+        threading.Thread(target=work, name="claude-suggest", daemon=True).start()
+
+    def _claude_outcome_text(self):
+        """One line per coin: were the Claude features kept, and what they did to skill."""
+        def fmt(value):
+            return "n/a" if value is None else f"{value:+.3f}"
+
+        lines = []
+        for symbol, forecast in self._forecasts.items():
+            report = forecast.attrs.get("ai_features")
+            if not report:
+                continue
+            verdict = ("used" if report["kept"]
+                       else "not used (did not beat the built-in features)")
+            lines.append(f"{display_name(symbol)}: {verdict}. Holdout skill "
+                         f"{fmt(report['base_skill'])} without, {fmt(report['with_skill'])} with.")
+        return "\n".join(lines)
+
+    def _sync_claude_indicator(self):
+        try:
+            self.dashboard.set_claude_active(self.claude.active_specs() is not None)
+        except Exception:
+            log_error("claude-indicator", traceback.format_exc())
 
     # -- error reporting ----------------------------------------------------
 

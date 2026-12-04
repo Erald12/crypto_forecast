@@ -43,6 +43,8 @@ Crypto Prediction by Erald. Powered by Random Forest, Extra Trees and Gradient B
   (about 2 in 3 times) for each horizon.
 - **Interactive chart:** the price history and the projection on one chart.
   Drag to pan, pinch to zoom, or use the + / − and Reset buttons.
+- **Claude feature assistant (optional):** tap the Claude logo in the header, paste an
+  Anthropic API key, then tap **Ask Claude for features**. See the section below.
 - **Offline-friendly:** downloaded months are kept on the device for good. If the
   network is unavailable, the app shows the last good data with a warning.
 - **Error screen:** startup and refresh errors show the full traceback, with a
@@ -107,6 +109,34 @@ For each coin, on every refresh:
 
 All the models are written in NumPy, because scikit-learn cannot be built for
 Android.
+
+---
+
+## Claude feature assistant (optional)
+
+The app works fully without it. Tap the **Claude logo** in the dashboard header to open
+the Claude window:
+
+1. Paste an Anthropic API key and tap **Save key**. (The key is kept unencrypted in the
+   app's private storage; use a key with a spend limit. It is only sent to
+   `api.anthropic.com`.)
+2. Tap **Ask Claude for features**. Claude gets the ticker, the names of the current
+   features and the model scores (no prices) and recommends up to 6 extra input features.
+3. Tap **Apply & Forecast**. The models are trained on the built-in features and again
+   with Claude's, on the same rows. Claude's features are kept only if they raise
+   holdout skill by 0.005 or more; otherwise the built-in set is used. The window shows
+   the result for each coin. A green dot on the logo means Claude features are on.
+
+Claude does not write code for the app. It picks from a fixed catalog in
+`app/forecasting/feature_catalog.py` (kind plus window length, for example
+`ret_sum` over 12 bars), and anything outside the catalog is dropped. Every feature
+uses only data up to the close of each bar, so there is no look-ahead. The model name
+is `CLAUDE_MODEL` in `app/config.py`.
+
+Choosing the better of two feature sets on the same holdout is a small form of
+selection on that holdout, so treat a gain of a few thousandths as noise.
+To use an official logo image, put it at `data/claude_logo.png`; otherwise the logo is
+drawn by the app.
 
 ---
 

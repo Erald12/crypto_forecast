@@ -40,7 +40,8 @@ import pandas as pd
 from app.data.cleaner import clean_ohlcv
 from app.forecasting.extra_trees import ExtraTreesModel
 from app.forecasting.direction import DirectionForecaster
-from app.forecasting.features import FEATURE_COLUMNS, build_features
+from app.forecasting.feature_catalog import normalize_specs
+from app.forecasting.features import FEATURE_COLUMNS, build_features, feature_columns
 from app.forecasting.gradient_boosting import GradientBoostingModel
 from app.forecasting.random_forest import RandomForestModel
 
@@ -54,6 +55,7 @@ MIN_ROWS = 200
 MIN_HOLDOUT_TRAIN = 100     # smallest training split for the holdout fit
 MIN_HOLDOUT_TEST = 20
 CHART_HISTORY_BARS = 180
+AI_MIN_GAIN = 0.005         # holdout skill the Claude features must add to be kept
 
 
 MODEL_BUILDERS = {
@@ -86,34 +88,63 @@ class Forecaster:
 
     # -- public -------------------------------------------------------------
 
-    def forecast(self, history, symbol="ASSET"):
+    def forecast(self, history, symbol="ASSET", extra_specs=None):
+        """
+        extra_specs: optional Claude-recommended features (feature_catalog.normalize_specs).
+        They are used only if they raise holdout skill by AI_MIN_GAIN; either way the
+        outcome is reported in out.attrs["ai_features"].
+        """
         df = clean_ohlcv(history)
         if len(df) < self.min_rows:
             raise ValueError(f"{symbol}: need at least {self.min_rows} 4h bars, got {len(df)}")
 
-        X, y = self._training_matrix(df)
+        specs = normalize_specs(extra_specs)
+        active, ai_report = [], None
+        X, y = self._training_matrix(df, specs)
         if len(X) < self.min_rows // 2:
             raise ValueError(f"{symbol}: only {len(X)} usable training rows after feature warm-up")
 
-        scores = {name: self._evaluate_holdout(name, X, y) for name in self.model_names}
-        chosen = self._choose_model(scores)
+        if specs:
+            # Both sets are scored on the same rows, so the comparison is fair.
+            n_base = len(FEATURE_COLUMNS)
+            base_scores = {name: self._evaluate_holdout(name, X[:, :n_base], y)
+                           for name in self.model_names}
+            base_choice = self._choose_model(base_scores)
+            ext_scores = {name: self._evaluate_holdout(name, X, y) for name in self.model_names}
+            ext_choice = self._choose_model(ext_scores)
+            base_skill = base_scores[base_choice]["skill"]
+            ext_skill = ext_scores[ext_choice]["skill"]
+            kept = ext_skill is not None and (base_skill is None or ext_skill > base_skill + AI_MIN_GAIN)
+            ai_report = {
+                "specs": specs, "kept": bool(kept),
+                "base_skill": base_skill, "with_skill": ext_skill,
+            }
+            if kept:
+                scores, chosen, active = ext_scores, ext_choice, specs
+            else:
+                X = X[:, :n_base]
+                scores, chosen = base_scores, base_choice
+        else:
+            scores = {name: self._evaluate_holdout(name, X, y) for name in self.model_names}
+            chosen = self._choose_model(scores)
 
         model = MODEL_BUILDERS[chosen](random_state=self.random_state).fit(X, y)
-        timestamps, prices = self._recursive_forecast(df, model)
+        timestamps, prices = self._recursive_forecast(df, model, active)
 
         out = self._build_output(
             df, symbol, timestamps, prices, scores[chosen], len(X),
             history.attrs.get("data_source", "unknown"), chosen, scores,
         )
-        out.attrs["direction"] = self._direction(df, out.attrs["warnings"])
+        out.attrs["ai_features"] = ai_report
+        out.attrs["direction"] = self._direction(df, out.attrs["warnings"], active)
         return out
 
-    def _direction(self, df, warnings):
+    def _direction(self, df, warnings, extra_specs=None):
         """Up/down probabilities. Returns None (and a warning) instead of failing the forecast."""
         if self.direction_forecaster is None:
             return None
         try:
-            return self.direction_forecaster.analyze(df)
+            return self.direction_forecaster.analyze(df, extra_specs or None)
         except Exception as exc:
             logger.warning("direction odds unavailable: %s", exc)
             warnings.append(f"Up/down odds unavailable: {exc}")
@@ -121,11 +152,11 @@ class Forecaster:
 
     # -- training -----------------------------------------------------------
 
-    def _training_matrix(self, df):
-        features = build_features(df)
+    def _training_matrix(self, df, extra_specs=None):
+        features = build_features(df, extra_specs)
         target = np.log(df["close"].shift(-1) / df["close"]).rename("y")
         data = features.join(target).dropna()
-        return data[FEATURE_COLUMNS].to_numpy(dtype=float), data["y"].to_numpy(dtype=float)
+        return data[feature_columns(extra_specs)].to_numpy(dtype=float), data["y"].to_numpy(dtype=float)
 
     def _evaluate_holdout(self, name, X, y):
         """Fit on the first part of the history and score on the last part."""
@@ -166,7 +197,7 @@ class Forecaster:
 
     # -- recursive rollout --------------------------------------------------
 
-    def _recursive_forecast(self, df, model):
+    def _recursive_forecast(self, df, model, extra_specs=None):
         window = df.iloc[-self.window:].copy()
         recent_range = float(
             ((window["high"] - window["low"]) / window["close"]).iloc[-RECENT_BARS:].mean()
@@ -182,8 +213,8 @@ class Forecaster:
         timestamps, prices = [], []
 
         for k in range(1, self.horizon + 1):
-            feats = build_features(window).iloc[-1]
-            x = feats[FEATURE_COLUMNS].to_numpy(dtype=float).reshape(1, -1)
+            feats = build_features(window, extra_specs).iloc[-1]
+            x = feats[feature_columns(extra_specs)].to_numpy(dtype=float).reshape(1, -1)
             if not np.isfinite(x).all():
                 raise ValueError("insufficient history to build features for rollout")
 

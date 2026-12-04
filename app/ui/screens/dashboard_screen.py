@@ -23,6 +23,9 @@ Interface used by main.py (unchanged):
   set_busy(bool)
   show_input_error(message)
   render({symbol: forecast_df})
+  set_claude_active(bool)       green dot on the Claude logo button
+
+Optional: on_claude() is called when the Claude logo is tapped. Without it the button is hidden.
 """
 
 import datetime
@@ -36,6 +39,7 @@ from kivy.uix.screenmanager import Screen
 from kivy.uix.stencilview import StencilView
 
 from app.ui.components.asset_selector import AssetSelector
+from app.ui.components.claude_button import ClaudeButton
 from app.ui.components.forecast_card import ForecastCard
 from app.ui.components.forecast_chart import ChartPanel
 from app.ui.motion import fade_in
@@ -124,7 +128,7 @@ class SummaryCard(BoxLayout):
 
 class DashboardScreen(Screen):
     def __init__(self, assets, on_refresh, on_asset_selected, on_expand=None,
-                 default_request=None, **kwargs):
+                 default_request=None, on_claude=None, **kwargs):
         super().__init__(**kwargs)
         self.assets = list(assets)
         self.focus_symbol = self.assets[0]
@@ -156,6 +160,16 @@ class DashboardScreen(Screen):
                                        height_dp=20)
         titles.add_widget(self.status_label)
         header.add_widget(titles)
+
+        # Claude logo: opens the window where the API key is entered (optional feature).
+        self.claude_btn = None
+        if on_claude is not None:
+            claude_slot = AnchorLayout(anchor_x="right", anchor_y="center",
+                                       size_hint_x=None, width=dp(48))
+            self.claude_btn = ClaudeButton()
+            self.claude_btn.bind(on_release=lambda *_: on_claude())
+            claude_slot.add_widget(self.claude_btn)
+            header.add_widget(claude_slot)
 
         refresh_slot = AnchorLayout(anchor_x="right", anchor_y="center",
                                     size_hint_x=None, width=dp(104))
@@ -246,6 +260,11 @@ class DashboardScreen(Screen):
         self._rebuild_assets()
         self._refresh_views()
         self._update_status()
+
+    def set_claude_active(self, active):
+        """Show a green dot on the Claude button while Claude features are switched on."""
+        if self.claude_btn is not None:
+            self.claude_btn.set_active(active)
 
     def set_busy(self, busy):
         self._busy = bool(busy)

@@ -23,6 +23,8 @@ features are neutral (taker share 0.5, z-scores 0), so the model still runs.
 import numpy as np
 import pandas as pd
 
+from app.forecasting.feature_catalog import compute_extra
+
 FEATURE_COLUMNS = [
     "ret_lag_1", "ret_lag_2", "ret_lag_3", "ret_lag_4", "ret_lag_5", "ret_lag_6",
     "taker_ratio", "taker_ratio_chg", "flow_net_6",
@@ -36,12 +38,21 @@ NEUTRAL_TAKER_SHARE = 0.5
 _LN2 = np.log(2.0)
 
 
-def build_features(df):
+def feature_columns(extra_specs=None):
+    """Built-in columns, then one column per extra (Claude-recommended) feature."""
+    return FEATURE_COLUMNS + [spec["name"] for spec in (extra_specs or [])]
+
+
+def build_features(df, extra_specs=None):
     """
     Build the feature matrix for a cleaned 4h OHLCV frame.
 
     Returns a frame aligned to df.index. Warm-up rows contain NaN; callers drop
     them. df.index must be a DatetimeIndex.
+
+    extra_specs is an optional list from feature_catalog.normalize_specs(). Those
+    columns come after the built-in ones, so X[:, :len(FEATURE_COLUMNS)] is always
+    the built-in set. With no extras the result is exactly FEATURE_COLUMNS.
     """
     open_ = df["open"].astype(float)
     close = df["close"].astype(float)
@@ -110,7 +121,10 @@ def build_features(df):
     out["dow_sin"] = np.sin(2 * np.pi * dow / 7.0)
     out["dow_cos"] = np.cos(2 * np.pi * dow / 7.0)
 
-    return out[FEATURE_COLUMNS].replace([np.inf, -np.inf], np.nan)
+    base = out[FEATURE_COLUMNS].replace([np.inf, -np.inf], np.nan)
+    if extra_specs:
+        base = base.join(compute_extra(df, extra_specs))
+    return base
 
 
 def _column(df, name, default):
