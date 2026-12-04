@@ -6,10 +6,13 @@ Source (same layout as https://data.binance.vision/data/spot/monthly/klines/):
      requested range. Completed months never change, so each one is cached on
      disk for good.
   2. Everything after the last monthly candle (the current month, and a month
-     Binance has not published yet) comes from Binance's public market-data
-     API, which serves the same BINANCE:<SYMBOL> 4h candles TradingView draws.
-     That recent part is cached for a few minutes, and the last cached copy
-     is reused if the network is down.
+     Binance has not published yet) is read from TradingView's BINANCE:<SYMBOL>
+     4h chart with tvdatafeed. TradingView timestamps are lined up with the
+     monthly candles first (matching closing prices over the overlap), so the
+     two series join with no gap and no shift. If tvdatafeed is not installed,
+     fails, or does not line up, the same candles come from Binance's public
+     market-data API instead. The recent part is cached for a few minutes, and
+     the last cached copy is reused if the network is down.
 
 Only the open time and OHLCV are kept. Candles that have not closed yet are
 dropped, so the newest row is always a finished 4h bar.
@@ -21,8 +24,8 @@ Public API:
   default_start()                              -> date
   set_cache_dir(path)
 
-`df.attrs["data_source"]` is "binance-vision", "binance-vision+api" or
-"stale-cache".
+`df.attrs["data_source"]` is "binance-vision", "binance-vision+tradingview",
+"binance-vision+api" or "stale-cache".
 """
 
 import csv
@@ -53,6 +56,13 @@ VISION_URL = ("https://data.binance.vision/data/spot/monthly/klines/"
 # regions where api.binance.com is. The second host is a fallback.
 API_HOSTS = ("https://data-api.binance.vision", "https://api.binance.com")
 PAGE_LIMIT = 1000
+
+# TradingView (tvdatafeed) is tried first for the candles after the monthly
+# files. Set USE_TRADINGVIEW = False to always use the Binance API instead.
+USE_TRADINGVIEW = True
+TV_OVERLAP_BARS = 60                 # bars read back over the monthly data to align timestamps
+TV_MAX_BARS = 5000                   # most bars TradingView returns in one request
+TV_MIN_MATCHES = 10                  # overlapping candles that must agree on close price
 
 TAIL_TTL_SECONDS = 30 * 60           # reuse the recent-candle cache this long
 NEGATIVE_CACHE_AFTER_DAYS = 62       # a missing month this old will stay missing
@@ -188,8 +198,12 @@ def load_history(symbol, start=None, end=None, use_cache=True, session=None, now
     source = "binance-vision"
     tail = []
     if gap_start + BAR_MS <= min(end_ms, now_ms):
-        tail, stale = _tail_rows(session, symbol, gap_start, end_ms, now_ms, use_cache)
-        source = "stale-cache" if stale else "binance-vision+api"
+        tail, tail_source = _tail_rows(session, symbol, gap_start, end_ms, now_ms,
+                                       use_cache, anchor_rows=monthly)
+        if tail_source == "stale-cache":
+            source = "stale-cache"
+        else:
+            source = f"binance-vision+{tail_source}" if monthly else tail_source
 
     rows = [r for r in _merge(monthly, tail) if start_ms <= r[0] < end_ms]
     if len(rows) < MIN_BARS:
@@ -272,26 +286,30 @@ def _parse_rows(stream):
 
 
 # ---------------------------------------------------------------------------
-# Recent candles from the public API
+# Recent candles: TradingView (tvdatafeed), with the Binance API as fallback
 # ---------------------------------------------------------------------------
 
-def _tail_rows(session, symbol, from_ms, until_ms, now_ms, use_cache):
-    """Returns (rows, is_stale). Falls back to the last cached copy if offline."""
+def _tail_rows(session, symbol, from_ms, until_ms, now_ms, use_cache, anchor_rows=None):
+    """
+    Returns (rows, source) with source "tradingview", "api" or "stale-cache".
+    `anchor_rows` are the monthly candles, used to line TradingView up.
+    Falls back to the last cached copy if offline.
+    """
     path = _cache_path(symbol, "tail", "csv")
     cached = _read_rows(path) if use_cache else None
     covers = bool(cached) and cached[0][0] <= from_ms
 
     if covers and time.time() - os.path.getmtime(path) < TAIL_TTL_SECONDS:
-        return [r for r in cached if r[0] >= from_ms], False
+        return [r for r in cached if r[0] >= from_ms], _read_tail_source(symbol)
 
     try:
-        rows = _fetch_klines(session, symbol, from_ms, min(until_ms, now_ms), now_ms)
+        rows, source = _fetch_tail(session, symbol, anchor_rows, from_ms, until_ms, now_ms)
     except InputError:
         raise
     except Exception as exc:
         if covers:
             logger.warning("Using stale recent candles for %s (%s)", symbol, exc)
-            return [r for r in cached if r[0] >= from_ms], True
+            return [r for r in cached if r[0] >= from_ms], "stale-cache"
         raise DataUnavailableError(
             f"{symbol}: could not fetch recent candles ({exc}). "
             "Check the network connection and try again."
@@ -299,7 +317,91 @@ def _tail_rows(session, symbol, from_ms, until_ms, now_ms, use_cache):
 
     if rows and until_ms >= now_ms:              # only cache a request that reaches 'now'
         _write_rows(path, rows)
-    return rows, False
+        _write_tail_source(symbol, source)
+    return rows, source
+
+
+def _fetch_tail(session, symbol, anchor_rows, from_ms, until_ms, now_ms):
+    """TradingView first; any problem there drops back to the Binance API."""
+    if USE_TRADINGVIEW:
+        try:
+            rows = _fetch_tradingview(symbol, anchor_rows, from_ms, until_ms, now_ms)
+            return rows, "tradingview"
+        except Exception as exc:
+            logger.info("TradingView candles for %s unavailable (%s: %s); using the Binance API",
+                        symbol, type(exc).__name__, exc)
+    rows = _fetch_klines(session, symbol, from_ms, min(until_ms, now_ms), now_ms)
+    return rows, "api"
+
+
+def _tv_history(symbol, n_bars):
+    """The last `n_bars` 4h candles of BINANCE:<symbol> from TradingView (a DataFrame)."""
+    from tvDatafeed import Interval, TvDatafeed    # imported here: the app runs without it
+    tv = TvDatafeed()                              # anonymous, no login
+    return tv.get_hist(symbol=symbol, exchange="BINANCE",
+                       interval=Interval.in_4_hour, n_bars=n_bars)
+
+
+def _fetch_tradingview(symbol, anchor_rows, from_ms, until_ms, now_ms):
+    """
+    Closed 4h candles with from_ms <= open time < until_ms, in UTC milliseconds,
+    joined seamlessly onto the monthly data. Raises if TradingView returns
+    nothing, does not line up with the monthly candles, or leaves a gap.
+    """
+    if not anchor_rows:
+        raise RuntimeError("no monthly candles to line TradingView up with")
+
+    first_wanted = from_ms - TV_OVERLAP_BARS * BAR_MS
+    n_bars = min(TV_MAX_BARS, int((now_ms - first_wanted) // BAR_MS) + 4)
+    df = _tv_history(symbol, n_bars)
+    if df is None or len(df) == 0:
+        raise RuntimeError("tvdatafeed returned no data")
+
+    # tvdatafeed gives naive datetimes in the local time of this device. Reading
+    # them back as local time restores UTC (daylight saving included); the
+    # overlap check below then removes any whole-hour offset that is left.
+    raw = []
+    for stamp, r in df.iterrows():
+        raw.append((int(stamp.to_pydatetime().timestamp() * 1000),
+                    float(r["open"]), float(r["high"]), float(r["low"]),
+                    float(r["close"]), float(r["volume"])))
+    shift_ms = _tv_shift_ms(raw, anchor_rows)
+
+    rows = []
+    for ts, o, h, lo, c, v in raw:
+        ts += shift_ms
+        if from_ms <= ts < until_ms and ts + BAR_MS <= now_ms:   # in range, and already closed
+            rows.append((ts, o, h, lo, c, v))
+    rows.sort()
+
+    if not rows or rows[0][0] != from_ms:
+        raise RuntimeError("TradingView data does not start where the monthly data ends")
+    expected = (rows[-1][0] - rows[0][0]) // BAR_MS + 1
+    if expected != len(rows):
+        raise RuntimeError(f"TradingView data has {expected - len(rows)} missing bar(s)")
+    return rows
+
+
+def _tv_shift_ms(raw, anchor_rows):
+    """
+    Whole-hour offset (in ms) that makes TradingView candles match the monthly
+    candles on closing price. Raises when too few candles match.
+    """
+    known_close = {r[0]: r[4] for r in anchor_rows}
+    best_hours, best_hits = 0, 0
+    for hours in range(-14, 15):
+        offset = hours * 3600 * 1000
+        hits = 0
+        for ts, _o, _h, _l, close, _v in raw:
+            ref = known_close.get(ts + offset)
+            if ref and abs(close - ref) / ref < 1e-6:
+                hits += 1
+        if hits > best_hits:
+            best_hours, best_hits = hours, hits
+    if best_hits < TV_MIN_MATCHES:
+        raise RuntimeError(
+            f"TradingView does not line up with the monthly data ({best_hits} matching candles)")
+    return best_hours * 3600 * 1000
 
 
 def _fetch_klines(session, symbol, from_ms, until_ms, now_ms):
@@ -386,6 +488,25 @@ def _get(session, url, **kwargs):
 
 def _cache_path(symbol, tag, ext):
     return os.path.join(CACHE_DIR, f"{symbol}_4h_{tag}.{ext}")
+
+
+def _read_tail_source(symbol):
+    """Which source wrote the cached recent candles ("tradingview" or "api")."""
+    try:
+        with open(_cache_path(symbol, "tail", "src"), "r", encoding="utf-8") as fh:
+            value = fh.read().strip()
+        return value if value in ("tradingview", "api") else "api"
+    except OSError:
+        return "api"
+
+
+def _write_tail_source(symbol, source):
+    path = _cache_path(symbol, "tail", "src")
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(source)
+    except OSError as exc:
+        logger.warning("Could not write cache marker %s: %s", path, exc)
 
 
 def _touch(path):
