@@ -25,7 +25,7 @@ source.exclude_patterns = *.md,*.spec,*.pyc
 # Python dependencies (python-for-android recipes only)
 #
 # Every package here has a python-for-android recipe, so nothing is installed
-# with pip for Android. yfinance, scikit-learn, and lxml are not used.
+# with pip for Android. scikit-learn and lxml are not used.
 # ---------------------------------------------------------------------------
 requirements = python3,kivy==2.3.0,numpy,pandas,python-dateutil,pytz,six,requests,urllib3,certifi,charset-normalizer,idna
 
