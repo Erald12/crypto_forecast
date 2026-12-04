@@ -6,6 +6,7 @@ Card layout (top to bottom):
   big current price
   sparkline: recent closes (solid) and 7-day projection (dashed)
   stat row: 7-day target | last 4h bar
+  odds row: chance of up/down after 4h | 1 day | 7 days
   footer: data source, or the first warning
 
 Every child has an explicit height, and the card height is the sum of its
@@ -17,11 +18,14 @@ from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.widget import Widget
 
+from app.forecasting.direction import HORIZON_LABELS, HORIZONS
 from app.ui.components.forecast_chart import PREVIEW_HISTORY_BARS
+from app.ui.odds import fmt_odds, horizon_result, odds_direction
 from app.ui.layout import (
     ACCENT,
     CARD,
     CARD_HI,
+    DOWN,
     MUTED,
     TEXT,
     TILE_RADIUS_DP,
@@ -192,7 +196,16 @@ class ForecastCard(BoxLayout):
         stats.add_widget(self.bar_tile)
         self.add_widget(stats)
 
-        # Row 5: footer.
+        # Row 5: chance of up or down. Coloured only when the edge is clear.
+        odds = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(8))
+        self.odds_tiles = {}
+        for horizon in HORIZONS:
+            tile = MetricTile(HORIZON_LABELS[horizon], height_dp=54)
+            self.odds_tiles[horizon] = tile
+            odds.add_widget(tile)
+        self.add_widget(odds)
+
+        # Row 6: footer.
         self.footer = make_label("Loading...", font_size=sp(11), color=MUTED, height_dp=16)
         self.add_widget(self.footer)
 
@@ -206,6 +219,8 @@ class ForecastCard(BoxLayout):
             self.sparkline.clear()
             self.target_tile.set_value("--")
             self.bar_tile.set_value("--")
+            for tile in self.odds_tiles.values():
+                tile.set_value("--")
             self.footer.text = "Tap Refresh Forecast to load."
             self.footer.color = MUTED
             return
@@ -225,6 +240,13 @@ class ForecastCard(BoxLayout):
 
         self.target_tile.set_value(fmt_price(a.get("expected_price_7d")), colour)
         self.bar_tile.set_value(fmt_ts(a.get("last_timestamp"), short=True))
+
+        direction = a.get("direction")
+        for horizon, tile in self.odds_tiles.items():
+            result = horizon_result(direction, horizon)
+            call = odds_direction(result)
+            tile.set_value(fmt_odds(result) if result else "n/a",
+                           UP if call > 0 else DOWN if call < 0 else MUTED)
 
         warnings = a.get("warnings") or []
         source = a.get("data_source", "unknown")

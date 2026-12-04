@@ -31,6 +31,12 @@ Crypto Prediction by Erald. Powered by Random Forest, Extra Trees and Gradient B
 
   The model with the highest holdout skill is chosen for each coin. The detail
   screen shows which model was chosen, and every model's skill.
+- **Up/down odds:** the chance that the close is above the latest close after
+  4 hours, 1 day and 7 days, for example "Up 54% / Down 46%". The numbers are
+  calibrated and checked on data the models never saw. They are coloured only
+  when the edge over the base rate is clear; otherwise the app says the call is
+  close to a coin flip. The detail screen also shows the typical move
+  (about 2 in 3 times) for each horizon.
 - **Interactive chart:** the price history and the projection on one chart.
   Drag to pan, pinch to zoom, or use the + / − and Reset buttons.
 - **Offline-friendly:** downloaded months are kept on the device for good. If the
@@ -72,6 +78,29 @@ For each coin, on every refresh:
 5. **Forecast.** The chosen model is retrained on all the data and rolled forward
    42 steps. Each step predicts the next 4-hour log return.
 
+6. **Up/down odds** (`app/forecasting/direction.py`), separate from the price
+   path above:
+   - One model per horizon (1, 6 and 42 bars), trained directly on that
+     horizon's label (close above the latest close, or not). One-step
+     probabilities are not chained, because the errors compound.
+   - Logistic regression, gradient boosting and random forest classifiers are
+     scored with walk-forward validation. The last 40% of the history is cut
+     into up to 4 consecutive test windows, and each window is predicted by a
+     model trained only on earlier bars. The last h bars before a window are
+     left out of training, because their labels reach into the window.
+   - Bars that moved less than 0.3 of recent volatility are skipped while
+     training, since their label is mostly noise. Scoring still uses every bar.
+   - Probabilities are calibrated (none, Platt or isotonic, whichever scores
+     best). Each test window is calibrated by a calibrator fitted on the other
+     windows, so no bar is calibrated on itself.
+   - Scores are compared with a base-rate baseline: log loss, Brier score, AUC,
+     accuracy, a reliability table, and the spread across windows.
+   - An edge is called clear only when it beats the base rate on log loss, the
+     AUC is more than 2 standard errors above 0.5 (counting overlapping labels
+     as fewer independent bars), and it holds in at least 3 of 4 windows.
+   - The model with the best calibrated log loss is retrained on all the data
+     and predicts the latest bar.
+
 All the models are written in NumPy, because scikit-learn cannot be built for
 Android.
 
@@ -91,7 +120,8 @@ crypto_forecast/
 │   └── build_binance_4h.py       Optional: build one CSV of 4h history (monthly zips + TradingView)
 ├── tests/
 │   ├── test_fetcher.py           Data loader tests with fake Binance responses
-│   └── test_features.py          Feature tests (no look-ahead, neutral flow) and forecast runs
+│   ├── test_features.py          Feature tests (no look-ahead, neutral flow) and forecast runs
+│   └── test_direction.py         Classifier, calibration, embargo and up/down odds tests
 ├── app/
 │   ├── config.py                 Default tickers, ticker limit, forecast steps, colours
 │   ├── data/
@@ -100,11 +130,14 @@ crypto_forecast/
 │   ├── forecasting/
 │   │   ├── features.py           Order-flow and candle features
 │   │   ├── forecaster.py         Model comparison, selection, and 7-day rollout
+│   │   ├── direction.py          Up/down odds: labels, walk-forward checks, calibration
+│   │   ├── classifiers.py        NumPy classifiers, calibrators and scoring metrics
 │   │   ├── gradient_boosting.py  Gradient boosting (NumPy)
 │   │   ├── random_forest.py      Random forest (NumPy)
 │   │   ├── extra_trees.py        Extra trees (NumPy)
 │   │   └── trees.py              Shared tree code for the ensembles
 │   └── ui/
+│       ├── odds.py               Text for the up/down odds (no Kivy)
 │       ├── layout.py             Theme, buttons, tags, text helpers, formatting
 │       ├── components/
 │       │   ├── asset_selector.py Segmented BTC / ETH / BNB selector
@@ -207,6 +240,10 @@ Other tunable values:
   Downloaded months never expire.
 - **Model size:** `n_estimators` and `max_depth` in `random_forest.py`,
   `extra_trees.py`, and `gradient_boosting.py`. Smaller values refresh faster.
+- **Up/down odds:** `HORIZONS` (4h, 1 day, 7 days), `DEADZONE_K` (0.3),
+  `MAX_FOLDS` (4) and `EVAL_FRACTION` (0.4) in `app/forecasting/direction.py`.
+  Fewer folds make the odds faster to compute. Pass `direction=False` to
+  `Forecaster` to turn them off.
 - **Holdout fraction:** `holdout_fraction` in `app/forecasting/forecaster.py`.
 
 ---
@@ -225,8 +262,13 @@ than the 200 bars the models need. Choose an earlier **From** date.
 **"was not found on Binance spot".** Check the ticker. It must be the Binance
 spot symbol, such as `BTCUSDT`, not `BTC-USD`.
 
+**Up/down odds say "needs about N usable 4h bars".** Walk-forward checks need
+more history than the price forecast. Choose an earlier **From** date (a year or
+more works well).
+
 **The first load is slow.** The first load of a ticker downloads one file per
-month and trains three models on the phone. Later loads reuse the downloaded
+month and trains three price models and, for the odds, three classifiers per horizon on
+the phone. Later loads reuse the downloaded
 months. A longer date range means more bars, so training takes longer.
 
 **The GitHub build fails.** Open the failed step and copy the first line
@@ -245,6 +287,13 @@ invalidate the build cache, so the next build will be a full one.
   currency, such as `ETHBTC`.
 - Binance publishes each monthly file a few days after the month ends. Until
   then, and for the current month, the recent candles come from the API.
+- The up/down odds are close to 50% most of the time, and that is expected.
+  A hit rate of 52 to 55% on 4h bars is a good result, and it fades at longer
+  horizons. A 7-day call uses heavily overlapping labels, so very few
+  independent bars back it, and the app will rarely call that edge clear.
+- Choosing the best of three classifiers on the same test windows is slightly
+  optimistic. Costs, spread and funding can remove a small edge, so a 53% hit
+  rate is thin for trading.
 - Holdout skill is measured on the last 15% of history only. A model that looks
   best on that period may not stay best.
 

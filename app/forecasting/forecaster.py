@@ -21,7 +21,12 @@ Output:
   forecast(...) returns a DataFrame with columns timestamp, predicted_close, lower, upper.
   .attrs holds: symbol, data_source, last_price, last_timestamp, expected_price_7d,
   pct_change_7d, recent_series, holdout_mae, naive_mae, skill, residual_std,
-  trained_rows, warnings, model, model_label, model_skills.
+  trained_rows, warnings, model, model_label, model_skills, direction.
+
+  direction holds the up/down probabilities from app/forecasting/direction.py
+  (probability the close is above the latest close after 4 hours, 1 day and
+  7 days, with calibration and walk-forward scores), or None if they could not
+  be computed. A failure there never blocks the price forecast.
 
 Known limitation: recursive multi-day price forecasts have low skill. The skill
 values and warnings are reported so the UI can show them.
@@ -34,6 +39,7 @@ import pandas as pd
 
 from app.data.cleaner import clean_ohlcv
 from app.forecasting.extra_trees import ExtraTreesModel
+from app.forecasting.direction import DirectionForecaster
 from app.forecasting.features import FEATURE_COLUMNS, build_features
 from app.forecasting.gradient_boosting import GradientBoostingModel
 from app.forecasting.random_forest import RandomForestModel
@@ -66,7 +72,7 @@ DEFAULT_MODEL = "gradient_boosting"
 class Forecaster:
     def __init__(self, horizon_steps=HORIZON_STEPS, holdout_fraction=0.15,
                  window=WINDOW_BARS, min_rows=MIN_ROWS, random_state=42,
-                 model_names=None):
+                 model_names=None, direction=True):
         self.horizon = int(horizon_steps)
         self.holdout_fraction = float(holdout_fraction)
         self.window = int(window)
@@ -76,6 +82,7 @@ class Forecaster:
         unknown = [name for name in self.model_names if name not in MODEL_BUILDERS]
         if unknown:
             raise ValueError(f"unknown model(s): {unknown}")
+        self.direction_forecaster = DirectionForecaster(random_state=random_state) if direction else None
 
     # -- public -------------------------------------------------------------
 
@@ -94,10 +101,23 @@ class Forecaster:
         model = MODEL_BUILDERS[chosen](random_state=self.random_state).fit(X, y)
         timestamps, prices = self._recursive_forecast(df, model)
 
-        return self._build_output(
+        out = self._build_output(
             df, symbol, timestamps, prices, scores[chosen], len(X),
             history.attrs.get("data_source", "unknown"), chosen, scores,
         )
+        out.attrs["direction"] = self._direction(df, out.attrs["warnings"])
+        return out
+
+    def _direction(self, df, warnings):
+        """Up/down probabilities. Returns None (and a warning) instead of failing the forecast."""
+        if self.direction_forecaster is None:
+            return None
+        try:
+            return self.direction_forecaster.analyze(df)
+        except Exception as exc:
+            logger.warning("direction odds unavailable: %s", exc)
+            warnings.append(f"Up/down odds unavailable: {exc}")
+            return None
 
     # -- training -----------------------------------------------------------
 
