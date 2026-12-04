@@ -34,6 +34,9 @@ _CLOSE = 90000 * np.exp(np.cumsum(_rng.normal(0, 0.006, len(STAMPS))))
 TRUTH = {ts: (c * 0.999, c * 1.002, c * 0.997, c, 100.0 + i)
          for i, (ts, c) in enumerate(zip(STAMPS, _CLOSE))}
 LAST_CLOSED = max(ts for ts in STAMPS if ts + BAR <= NOW_MS)
+# quote volume, trade count, taker buy base volume, taker buy quote volume
+FLOW = {ts: (TRUTH[ts][3] * TRUTH[ts][4], 500.0 + i, 0.4 * TRUTH[ts][4], 0.4 * TRUTH[ts][3] * TRUTH[ts][4])
+        for i, ts in enumerate(STAMPS)}
 
 
 class Resp:
@@ -52,8 +55,9 @@ def month_zip(year, month):
         d = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
         if (d.year, d.month) == (year, month):
             o, h, lo, c, v = TRUTH[ts]
+            q, n, tb, tbq = FLOW[ts]
             stamp = ts * 1000 if year == 2026 and month < 6 else ts   # microseconds, then milliseconds
-            lines.append(f"{stamp},{o},{h},{lo},{c},{v},0,0,0,0,0,0")
+            lines.append(f"{stamp},{o},{h},{lo},{c},{v},0,{q},{n},{tb},{tbq},0")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("x.csv", "\n".join(lines))
@@ -78,7 +82,7 @@ class FakeSession:
         self.api_calls.append(params)
         if self.bad_symbol:
             return Resp(400, js={"code": -1121, "msg": "Invalid symbol."})
-        page = [[ts, *map(str, TRUTH[ts][:4]), str(TRUTH[ts][4]), ts + BAR - 1]
+        page = [[ts, *map(str, TRUTH[ts][:4]), str(TRUTH[ts][4]), ts + BAR - 1, *map(str, FLOW[ts])]
                 for ts in STAMPS if params["startTime"] <= ts <= params["endTime"]][:params["limit"]]
         return Resp(200, js=page)
 
@@ -139,7 +143,11 @@ class LoadHistoryTests(unittest.TestCase):
         got = [int(t.replace(tzinfo=timezone.utc).timestamp() * 1000) for t in df.index]
         self.assertEqual(got, expected)
         self.assertTrue(np.allclose(df["close"].to_numpy(), [TRUTH[ts][3] for ts in expected]))
-        self.assertEqual(list(df.columns), ["open", "high", "low", "close", "volume"])
+        self.assertEqual(list(df.columns), ["open", "high", "low", "close", "volume",
+                                            "quote_volume", "trades", "taker_buy_base",
+                                            "taker_buy_quote"])
+        self.assertTrue(np.allclose(df["taker_buy_base"].to_numpy(), [FLOW[ts][2] for ts in expected]))
+        self.assertTrue(np.allclose(df["trades"].to_numpy(), [FLOW[ts][1] for ts in expected]))
 
     def test_monthly_plus_api_tail(self):
         s = FakeSession()
@@ -178,6 +186,15 @@ class LoadHistoryTests(unittest.TestCase):
         self.assert_complete(df)
         self.assertEqual(len(s2.zip_calls), 0)      # months cached, plus 2025 "missing" markers
         self.assertEqual(len(s2.api_calls), 0)      # tail still fresh
+
+    def test_old_six_column_cache_is_downloaded_again(self):
+        old_month = os.path.join(self._tmp.name, "BTCUSDT_4h_2026-02.csv")
+        with open(old_month, "w", encoding="utf-8") as fh:
+            fh.write(f"{ms(2026, 2, 1)},1,2,0.5,1.5,10\n")      # cache from before order flow
+        s = FakeSession()
+        df = self.load(s)
+        self.assert_complete(df)                    # replaced by the full 10-field rows
+        self.assertTrue(any("2026-02" in url for url in s.zip_calls))
 
     def test_stale_tail_used_when_offline(self):
         self.load(FakeSession())
@@ -254,6 +271,13 @@ class TradingViewTailTests(unittest.TestCase):
         self.assertEqual(df.attrs["data_source"], "binance-vision+tradingview")
         self.assertEqual(s.api_calls, [])
         self.assertLessEqual(self.tv_calls[0][1], fetcher.TV_MAX_BARS)
+
+    def test_tradingview_tail_has_neutral_order_flow(self):
+        self.fake_tv()
+        df = self.load(FakeSession())
+        tail = df[df.index >= datetime(2026, 12, 1)]
+        self.assertTrue(tail["taker_buy_base"].isna().all())     # TradingView has no order flow
+        self.assertTrue(df[df.index < datetime(2026, 12, 1)]["taker_buy_base"].notna().all())
 
     def test_whole_hour_offset_is_corrected(self):
         self.fake_tv(hour_offset=3)
