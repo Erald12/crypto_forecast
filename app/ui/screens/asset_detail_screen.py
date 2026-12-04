@@ -37,6 +37,7 @@ from app.ui.layout import (
     fmt_pct,
     fmt_price,
     fmt_ts,
+    pair_label,
     make_button,
     make_label,
     make_paragraph,
@@ -107,7 +108,7 @@ class AssetDetailScreen(Screen):
             return
 
         attrs = forecast.attrs
-        self.content.add_widget(self._hero(name, attrs))
+        self.content.add_widget(self._hero(pair_label(symbol), attrs))
 
         panel = ChartPanel(on_expand=lambda: self._expand())
         panel.show_forecast(f"{name} · 7-day projection (4h bars)", forecast)
@@ -141,7 +142,7 @@ class AssetDetailScreen(Screen):
         apply_background(card, CARD)
         card.bind(minimum_height=card.setter("height"))
 
-        card.add_widget(make_label(f"{name} / USD · last 4h bar {fmt_ts(attrs.get('last_timestamp'), short=True)}",
+        card.add_widget(make_label(f"{name} · last 4h bar {fmt_ts(attrs.get('last_timestamp'), short=True)}",
                                    font_size=sp(11), color=MUTED, height_dp=16))
         card.add_widget(make_label(fmt_price(attrs.get("last_price")), font_size=sp(32),
                                    bold=True, height_dp=42))
