@@ -6,15 +6,20 @@ Packaged with Buildozer and built by GitHub Actions.
 
 Module contracts this file relies on:
   app/config.py
-      APP_NAME, ASSETS, INTERVAL ("4h"), HISTORY_PERIOD, FORECAST_STEPS (42), BG_COLOR
+      APP_NAME, ASSETS, MAX_TICKERS, INTERVAL ("4h"), FORECAST_STEPS (42), BG_COLOR
   app/data/fetcher.py
-      load_history(symbol, interval, period) -> pandas.DataFrame
+      load_history(symbol, start, end) -> pandas.DataFrame   (Binance 4h klines)
+      parse_symbols(text, limit), parse_range(start, end), default_start(),
+      set_cache_dir(path), InputError
   app/forecasting/forecaster.py
       class Forecaster(horizon_steps)
           .forecast(history_df, symbol) -> pandas.DataFrame
   app/ui/screens/dashboard_screen.py
-      class DashboardScreen(Screen): __init__(assets, on_refresh, on_asset_selected, **kwargs)
-          set_busy(bool), render(forecasts: dict[str, DataFrame])
+      class DashboardScreen(Screen): __init__(assets, on_refresh, on_asset_selected,
+                                              on_expand, default_request, **kwargs)
+          on_refresh(request: {"tickers", "start", "end"} as typed by the user)
+          set_assets(list), set_busy(bool), show_input_error(str),
+          render(forecasts: dict[str, DataFrame])
   app/ui/screens/asset_detail_screen.py
       class AssetDetailScreen(Screen): __init__(on_back, **kwargs)
           show_asset(symbol, forecast)
@@ -43,7 +48,14 @@ from kivy.uix.scrollview import ScrollView
 _IMPORT_ERROR = None
 try:
     from app import config
-    from app.data.fetcher import load_history
+    from app.data.fetcher import (
+        InputError,
+        default_start,
+        load_history,
+        parse_range,
+        parse_symbols,
+        set_cache_dir,
+    )
     from app.forecasting.forecaster import Forecaster
     from app.ui.screens.asset_detail_screen import AssetDetailScreen
     from app.ui.screens.dashboard_screen import DashboardScreen
@@ -194,6 +206,7 @@ class CryptoForecastApp(App):
         self.root_container = None
         self.forecaster = None
         self._forecasts = {}
+        self._request = None          # validated: {"symbols": [...], "start": str|None, "end": str|None}
         self._busy = False
         self._retry_action = self._bootstrap
 
@@ -207,6 +220,7 @@ class CryptoForecastApp(App):
         self.root_container.add_widget(self.screen_manager)
         try:
             set_log_dir(self.user_data_dir)
+            set_cache_dir(os.path.join(self.user_data_dir, "market_cache"))
             Window.clearcolor = config.BG_COLOR
             Window.softinput_mode = "below_target"
             Window.bind(on_keyboard=self._on_keyboard)
@@ -242,6 +256,11 @@ class CryptoForecastApp(App):
                 on_refresh=self.refresh_forecasts,
                 on_asset_selected=self.open_asset,
                 on_expand=self.open_chart,
+                default_request={
+                    "tickers": " ".join(config.ASSETS),
+                    "start": default_start().strftime("%Y-%m"),
+                    "end": "",
+                },
             )
             self.screen_manager.add_widget(dashboard)
             detail = AssetDetailScreen(name="detail", on_back=self.go_dashboard,
@@ -323,30 +342,60 @@ class CryptoForecastApp(App):
 
     # -- refresh (background work) -----------------------------------------
 
-    def refresh_forecasts(self, *_):
+    def refresh_forecasts(self, *args):
+        """
+        Load data and forecast. The dashboard passes the typed request
+        ({"tickers", "start", "end"}). With no request (startup, Retry) the
+        last valid one is used, or the defaults on the first run.
+        """
         self._retry_action = self.refresh_forecasts
         try:
             if self._busy:
                 return
+            typed = args[0] if args and isinstance(args[0], dict) else None
+            try:
+                self._request = self._validate_request(typed or self._request_or_default())
+            except InputError as exc:
+                self.dashboard.show_input_error(exc)
+                return
+
             self._busy = True
             self._remove_screen("error")
             self.screen_manager.current = "dashboard"
+            self.dashboard.set_assets(self._request["symbols"])
             self.dashboard.set_busy(True)
-            threading.Thread(target=self._refresh_worker,
+            threading.Thread(target=self._refresh_worker, args=(self._request,),
                              name="forecast-refresh", daemon=True).start()
         except Exception:
             self._busy = False
             self._report_error("refresh-start", "Could not start refresh")
 
-    def _refresh_worker(self):
-        """Runs off the UI thread. Fetches data and runs the model per asset."""
+    def _request_or_default(self):
+        if self._request is not None:
+            return {"tickers": " ".join(self._request["symbols"]),
+                    "start": self._request["start"] or "",
+                    "end": self._request["end"] or ""}
+        return {"tickers": " ".join(config.ASSETS),
+                "start": default_start().strftime("%Y-%m"),
+                "end": ""}
+
+    @staticmethod
+    def _validate_request(typed):
+        """Turn the typed text into a checked request. Raises InputError with a readable message."""
+        symbols = parse_symbols(typed.get("tickers", ""), limit=config.MAX_TICKERS)
+        start = (typed.get("start") or "").strip()
+        end = (typed.get("end") or "").strip()
+        parse_range(start, end)           # validates both dates and their order
+        return {"symbols": symbols, "start": start or None, "end": end or None}
+
+    def _refresh_worker(self, request):
+        """Runs off the UI thread. Downloads data and runs the models per ticker."""
         forecasts, failures = {}, {}
         try:
-            for symbol in config.ASSETS:
+            for symbol in request["symbols"]:
                 try:
-                    history = load_history(symbol,
-                                           interval=config.INTERVAL,
-                                           period=config.HISTORY_PERIOD)
+                    history = load_history(symbol, start=request["start"],
+                                           end=request["end"])
                     forecasts[symbol] = self.forecaster.forecast(history, symbol)
                 except Exception:
                     tb = traceback.format_exc()
@@ -364,7 +413,7 @@ class CryptoForecastApp(App):
         """Runs on the UI thread."""
         self._busy = False
         try:
-            self._forecasts.update(forecasts)
+            self._forecasts = dict(forecasts)
             self.dashboard.set_busy(False)
             self.dashboard.render(self._forecasts)
             if failures:
