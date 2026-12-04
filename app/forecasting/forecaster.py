@@ -13,6 +13,8 @@ Method:
   * Target is the next 4h bar's log return.
   * The forecast is recursive: each predicted bar is appended to a working window,
     and features are recomputed for the next step. 42 steps = 168 hours (7 days).
+    Predicted bars carry neutral order flow, so flow features only inform the
+    first steps and fade to neutral after that.
   * Bands are approximate 95% ranges from the holdout residual spread, widening with sqrt(k).
 
 Output:
@@ -151,6 +153,9 @@ class Forecaster:
         )
         half_range = recent_range / 2.0
         recent_volume = float(window["volume"].iloc[-24:].mean())
+        has_flow = all(c in window.columns for c in
+                       ("quote_volume", "trades", "taker_buy_base", "taker_buy_quote"))
+        recent_trades = float(window["trades"].iloc[-24:].mean()) if has_flow else np.nan
 
         last_ts = window.index[-1]
         step = pd.Timedelta(hours=BAR_HOURS)
@@ -169,16 +174,21 @@ class Forecaster:
             ts = last_ts + k * step
             upper_wick = max(prev_close, new_close) * (1.0 + half_range)
             lower_wick = min(prev_close, new_close) * (1.0 - half_range)
-            bar = pd.DataFrame(
-                {
-                    "open": [prev_close],
-                    "high": [upper_wick],
-                    "low": [lower_wick],
-                    "close": [new_close],
-                    "volume": [recent_volume],
-                },
-                index=pd.DatetimeIndex([ts]),
-            )
+            fields = {
+                "open": [prev_close],
+                "high": [upper_wick],
+                "low": [lower_wick],
+                "close": [new_close],
+                "volume": [recent_volume],
+            }
+            if has_flow:
+                # Future order flow is unknown, so predicted bars carry neutral flow:
+                # buyers and sellers equal, typical trade count.
+                fields["quote_volume"] = [recent_volume * new_close]
+                fields["trades"] = [recent_trades]
+                fields["taker_buy_base"] = [0.5 * recent_volume]
+                fields["taker_buy_quote"] = [0.5 * recent_volume * new_close]
+            bar = pd.DataFrame(fields, index=pd.DatetimeIndex([ts]))
             window = pd.concat([window, bar]).iloc[-self.window:]
 
             timestamps.append(ts)
